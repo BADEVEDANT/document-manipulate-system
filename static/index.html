@@ -68,9 +68,12 @@
       <div class="left-col">
         <!-- Step 1 -->
         <section class="clay-card">
-          <div class="card-header">
-            <span class="step-badge">1</span>
-            <h2>Upload Source Document</h2>
+          <div class="card-header space-between">
+            <div class="row-gap">
+              <span class="step-badge">1</span>
+              <h2>Upload Source Document</h2>
+            </div>
+            <button id="clearWorkspaceBtn" class="clay-btn clay-btn-ghost clay-btn-sm hidden" type="button" title="Remove saved document and edits">Clear Saved</button>
           </div>
           <label class="dropzone" id="docDropzone">
             <input type="file" id="docFileInput" accept=".pdf,.docx,.png,.jpg,.jpeg,.webp,.bmp" hidden />
@@ -198,9 +201,22 @@
             </div>
           </div>
 
-          <div class="preview-tabs" id="previewTabs" style="display:none;">
-            <button class="tab-btn active" data-tab="original">Original (Click to edit / Drag to move / Drop new text)</button>
-            <button class="tab-btn" data-tab="cloned">Cloned Output Preview</button>
+          <div class="preview-tabs space-between wrap-header" id="previewTabs" style="display:none;">
+            <div class="row-gap">
+              <button class="tab-btn active" data-tab="original">Edit &amp; Drag Mode</button>
+              <button class="tab-btn" data-tab="cloned">Cloned Output Preview</button>
+            </div>
+            <div class="row-gap">
+              <button id="marqueeToolBtn" class="clay-btn clay-btn-ghost clay-btn-sm" type="button" title="Drag a box anywhere on the document to capture, copy, crop, or erase an area">Capture Area</button>
+              <button id="pasteGraphicBtn" class="clay-btn clay-btn-ghost clay-btn-sm hidden" type="button" title="Paste copied graphic (Ctrl+V)">Paste Graphic</button>
+            </div>
+          </div>
+
+          <div id="gfxActionBar" class="bulk-bar hidden">
+            <span id="selectedGfxLabel" class="muted">Graphic selected</span>
+            <button id="copyGfxBtn" class="clay-btn clay-btn-ghost clay-btn-sm" type="button" title="Copy graphic (Ctrl+C)">Copy</button>
+            <button id="cropGfxBtn" class="clay-btn clay-btn-ghost clay-btn-sm" type="button" title="Crop selected graphic">Crop</button>
+            <button id="toggleDeleteGfxBtn" class="clay-btn clay-btn-ghost clay-btn-sm" type="button" title="Remove or restore graphic (Delete)">Remove</button>
           </div>
 
           <div class="preview-stage-wrap">
@@ -216,6 +232,31 @@
       </div>
     </div>
   </main>
+
+  <!-- Interactive Graphic Crop Modal -->
+  <div id="cropModal" class="crop-modal hidden" role="dialog" aria-modal="true" aria-labelledby="cropModalTitle">
+    <div class="clay-card crop-modal-card">
+      <div class="card-header space-between">
+        <h2 id="cropModalTitle">Crop Graphic</h2>
+        <button id="cropCancelBtn" class="clay-btn clay-btn-ghost clay-btn-sm" type="button">Cancel</button>
+      </div>
+      <div class="crop-stage-wrap">
+        <div id="cropStage" class="crop-stage">
+          <img id="cropPreviewImg" alt="Crop target" />
+          <div id="cropBox" class="crop-box">
+            <div class="crop-handle ch-tl" data-corner="tl"></div>
+            <div class="crop-handle ch-tr" data-corner="tr"></div>
+            <div class="crop-handle ch-bl" data-corner="bl"></div>
+            <div class="crop-handle ch-br" data-corner="br"></div>
+          </div>
+        </div>
+      </div>
+      <div class="crop-actions">
+        <button id="cropResetBtn" class="clay-btn clay-btn-ghost clay-btn-sm" type="button">Reset Crop</button>
+        <button id="cropApplyBtn" class="clay-btn clay-btn-primary clay-btn-sm" type="button">Apply Crop</button>
+      </div>
+    </div>
+  </div>
 
   <footer class="site-footer">
     <a href="https://www.thevertiq.in/" target="_blank" rel="noopener noreferrer" class="footer-inner footer-link">

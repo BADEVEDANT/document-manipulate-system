@@ -352,21 +352,39 @@ def _sample_bg_color(pil_img: Image.Image, bbox: list[float], scale: float) -> t
     return (r, g, b)
 
 
+def extract_pdf_region_png(pdf_bytes: bytes, page_idx: int, bbox: list[float], dpi: int = 240) -> tuple[bytes, int, int]:
+    """Extract a crisp PNG snapshot of a specific PDF region for copy/paste/crop manipulation."""
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    page = doc[page_idx]
+    clip = fitz.Rect(bbox[0], bbox[1], bbox[2], bbox[3]) & page.rect
+    pix = page.get_pixmap(dpi=dpi, clip=clip, alpha=False)
+    return pix.tobytes("png"), pix.width, pix.height
+
+
 def clone_pdf(
     pdf_bytes: bytes,
     replacements: dict[str, str],
     offsets: dict[str, dict[str, float]] | None = None,
     graphic_offsets: dict[str, dict[str, float]] | None = None,
+    graphic_transforms: dict[str, dict[str, Any]] | None = None,
     added_texts: list[dict[str, Any]] | None = None,
     font_overrides: dict[str, dict[str, Any]] | None = None,
     added_images: list[dict[str, Any]] | None = None,
 ) -> bytes:
-    """Redact modified/moved text and moved graphics in-place, then re-render with matched style & strict box-fit."""
+    """Redact modified/moved text and moved/deleted/cropped graphics in-place, then re-render losslessly."""
     offsets = offsets or {}
     graphic_offsets = graphic_offsets or {}
+    graphic_transforms = graphic_transforms or {}
     added_texts = added_texts or []
     font_overrides = font_overrides or {}
     added_images = added_images or []
+
+    # Merge legacy graphic_offsets into graphic_transforms cleanly
+    merged_gfx: dict[str, dict[str, Any]] = {}
+    for gid, off in graphic_offsets.items():
+        merged_gfx[gid] = {"dx": off.get("dx", 0.0), "dy": off.get("dy", 0.0)}
+    for gid, tr in graphic_transforms.items():
+        merged_gfx[gid] = {**merged_gfx.get(gid, {}), **tr}
 
     extracted = extract_pdf_fields(pdf_bytes, preview_dpi=72)
     field_map = {f["id"]: f for f in extracted["fields"]}
@@ -375,7 +393,7 @@ def clone_pdf(
     doc = fitz.open(stream=pdf_bytes, filetype="pdf")
     src_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
 
-    # Group targeted text fields and moved graphics by page
+    # Group targeted text fields and manipulated graphics by page
     text_by_page: dict[int, list[tuple[dict[str, Any], str, float, float, dict[str, Any]]]] = {}
     for fid, field in field_map.items():
         new_text = replacements.get(fid, field["text"])
@@ -386,14 +404,22 @@ def clone_pdf(
             continue
         text_by_page.setdefault(field["page"], []).append((field, new_text, dx, dy, fov))
 
-    gfx_by_page: dict[int, list[tuple[dict[str, Any], float, float]]] = {}
-    for gid, off in graphic_offsets.items():
-        dx, dy = float(off.get("dx", 0.0)), float(off.get("dy", 0.0))
-        if abs(dx) < 0.5 and abs(dy) < 0.5:
-            continue
+    gfx_by_page: dict[int, list[tuple[dict[str, Any], dict[str, Any]]]] = {}
+    for gid, tr in merged_gfx.items():
         g = graphic_map.get(gid)
-        if g:
-            gfx_by_page.setdefault(g["page"], []).append((g, dx, dy))
+        if not g:
+            continue
+        gb = g["bbox"]
+        orig_w, orig_h = gb[2] - gb[0], gb[3] - gb[1]
+        dx, dy = float(tr.get("dx", 0.0)), float(tr.get("dy", 0.0))
+        deleted = bool(tr.get("deleted", False))
+        has_crop = tr.get("crop") is not None and tr.get("crop") != [0.0, 0.0, 1.0, 1.0]
+        has_resize = (
+            (tr.get("width") is not None and abs(float(tr["width"]) - orig_w) >= 1.0)
+            or (tr.get("height") is not None and abs(float(tr["height"]) - orig_h) >= 1.0)
+        )
+        if deleted or has_crop or has_resize or abs(dx) >= 0.5 or abs(dy) >= 0.5:
+            gfx_by_page.setdefault(g["page"], []).append((g, tr))
 
     added_by_page: dict[int, list[dict[str, Any]]] = {}
     for item in added_texts:
@@ -419,9 +445,9 @@ def clone_pdf(
         pix = page.get_pixmap(dpi=sample_dpi, alpha=False)
         pil_img = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
 
-        # 1. Redact moved graphics (erase old location)
+        # 1. Redact manipulated/deleted graphics (erase old location)
         gfx_items = gfx_by_page.get(page_idx, [])
-        for g, dx, dy in gfx_items:
+        for g, _tr in gfx_items:
             gb = g["bbox"]
             bg_rgb = _sample_bg_color(pil_img, gb, scale)
             page.add_redact_annot(fitz.Rect(gb[0] - 1, gb[1] - 1, gb[2] + 1, gb[3] + 1), fill=bg_rgb)
@@ -435,18 +461,35 @@ def clone_pdf(
             page.add_redact_annot(redact_rect, fill=bg_rgb)
             draw_ops.append({"field": field, "new_text": new_text, "dx": dx, "dy": dy, "fov": fov})
 
-        # Apply text redactions without touching unmoved graphics; for moved graphics, allow removing old art
+        # Apply text redactions without touching unmoved graphics; for moved/deleted graphics, remove old art
         if gfx_items:
             page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_REMOVE, graphics=fitz.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED)
         else:
             page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE)
 
-        # 3. Re-place moved graphics losslessly from src_doc (keeps vectors 100% vector!)
-        for g, dx, dy in gfx_items:
+        # 3. Re-place non-deleted graphics losslessly from src_doc (with crop, resize & move!)
+        for g, tr in gfx_items:
+            if bool(tr.get("deleted", False)):
+                continue
             gb = g["bbox"]
-            orig_rect = fitz.Rect(gb[0], gb[1], gb[2], gb[3])
-            dest_rect = fitz.Rect(gb[0] + dx, gb[1] + dy, gb[2] + dx, gb[3] + dy)
-            page.show_pdf_page(dest_rect, src_doc, page_idx, clip=orig_rect)
+            orig_w, orig_h = gb[2] - gb[0], gb[3] - gb[1]
+            crop_norm = tr.get("crop")
+            if crop_norm and len(crop_norm) == 4:
+                cx0, cy0, cx1, cy1 = [float(v) for v in crop_norm]
+                src_clip = fitz.Rect(
+                    gb[0] + cx0 * orig_w,
+                    gb[1] + cy0 * orig_h,
+                    gb[0] + cx1 * orig_w,
+                    gb[1] + cy1 * orig_h,
+                )
+            else:
+                src_clip = fitz.Rect(gb[0], gb[1], gb[2], gb[3])
+
+            dx, dy = float(tr.get("dx", 0.0)), float(tr.get("dy", 0.0))
+            tw = max(8.0, float(tr.get("width") or src_clip.width))
+            th = max(8.0, float(tr.get("height") or src_clip.height))
+            dest_rect = fitz.Rect(gb[0] + dx, gb[1] + dy, gb[0] + dx + tw, gb[1] + dy + th)
+            page.show_pdf_page(dest_rect, src_doc, page_idx, clip=src_clip)
 
         # 4. Draw updated/moved/resized text with matched system font or Base14 fallback
         for op in draw_ops:

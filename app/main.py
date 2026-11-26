@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
+import shutil
 import uuid
 from pathlib import Path
 from typing import Any
@@ -10,30 +13,66 @@ from typing import Any
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
+from PIL import Image
 
 from app.converter import convert_output
 from app.demo_generator import ensure_demo_files
 from app.docx_engine import clone_docx, extract_docx_fields
-from app.image_engine import clone_image, extract_image_fields, prepare_overlay_image
+from app.image_engine import clone_image, extract_image_fields, extract_image_region_png, prepare_overlay_image
 from app.mapper import auto_map_fields, parse_user_info
-from app.pdf_engine import clone_pdf, extract_pdf_fields
+from app.pdf_engine import clone_pdf, extract_pdf_fields, extract_pdf_region_png
 
 IMAGE_EXTS = {"png", "jpg", "jpeg", "webp", "bmp"}
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
 DEMO_DIR = BASE_DIR / "demo_docs"
+SESSION_DIR = BASE_DIR / ".sessions"
 
-app = FastAPI(title="Zero-AI Document Cloner", version="1.0.0")
+app = FastAPI(title="Vertiq Document Cloner", version="1.1.0")
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-# In-memory session store for uploaded documents (suitable for local/single-instance MVP)
 SESSIONS: dict[str, dict[str, Any]] = {}
+
+
+def _save_session_to_disk(session_id: str, filename: str, ext: str, doc_bytes: bytes, extracted: dict[str, Any]) -> None:
+    sdir = SESSION_DIR / session_id
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / f"source.{ext}").write_bytes(doc_bytes)
+    meta = {"filename": filename, "ext": ext, "extracted": extracted}
+    (sdir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+
+def _get_session(session_id: str) -> dict[str, Any] | None:
+    if session_id in SESSIONS:
+        return SESSIONS[session_id]
+    safe_id = Path(session_id).name
+    sdir = SESSION_DIR / safe_id
+    meta_path = sdir / "meta.json"
+    if not meta_path.exists():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        ext = meta["ext"]
+        src_path = sdir / f"source.{ext}"
+        if not src_path.exists():
+            return None
+        session = {
+            "filename": meta["filename"],
+            "ext": ext,
+            "bytes": src_path.read_bytes(),
+            "extracted": meta["extracted"],
+        }
+        SESSIONS[session_id] = session
+        return session
+    except Exception:
+        return None
 
 
 @app.on_event("startup")
 def _startup() -> None:
     ensure_demo_files(DEMO_DIR)
+    SESSION_DIR.mkdir(parents=True, exist_ok=True)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -94,6 +133,7 @@ def _register_document(doc_bytes: bytes, filename: str) -> dict[str, Any]:
         "bytes": doc_bytes,
         "extracted": extracted,
     }
+    _save_session_to_disk(session_id, filename, ext, doc_bytes, extracted)
 
     return {
         "session_id": session_id,
@@ -116,13 +156,42 @@ async def upload_document(file: UploadFile = File(...)) -> dict[str, Any]:
     return _register_document(content, file.filename or "document.pdf")
 
 
+@app.get("/api/session/{session_id}")
+def get_saved_session(session_id: str) -> dict[str, Any]:
+    session = _get_session(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    ext_data = session["extracted"]
+    return {
+        "session_id": session_id,
+        "filename": session["filename"],
+        "file_type": ext_data["file_type"],
+        "ext": session["ext"],
+        "page_count": ext_data["page_count"],
+        "theme_family": ext_data.get("theme_family", "sans"),
+        "fields": ext_data["fields"],
+        "graphics": ext_data.get("graphics", []),
+        "previews": ext_data["previews"],
+    }
+
+
+@app.delete("/api/session/{session_id}")
+def delete_saved_session(session_id: str) -> dict[str, bool]:
+    SESSIONS.pop(session_id, None)
+    safe_id = Path(session_id).name
+    sdir = SESSION_DIR / safe_id
+    if sdir.exists():
+        shutil.rmtree(sdir, ignore_errors=True)
+    return {"deleted": True}
+
+
 @app.post("/api/auto-map")
 async def auto_map(
     session_id: str = Form(...),
     info_text: str = Form(""),
     info_file: UploadFile | None = File(None),
 ) -> dict[str, Any]:
-    session = SESSIONS.get(session_id)
+    session = _get_session(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session expired or not found. Please re-upload the document.")
 
@@ -154,9 +223,6 @@ async def prepare_signature(
     remove_bg: bool = Form(True),
 ) -> dict[str, Any]:
     """Convert an uploaded signature/logo into a transparent trimmed PNG data URL."""
-    import base64
-    import io
-
     raw = await file.read()
     if not raw:
         raise HTTPException(status_code=400, detail="Empty signature file.")
@@ -172,18 +238,79 @@ async def prepare_signature(
     }
 
 
+@app.post("/api/extract-graphic")
+async def extract_graphic_region(
+    session_id: str = Form(...),
+    page: int = Form(0),
+    bbox_json: str = Form(...),
+    remove_bg: bool = Form(False),
+) -> dict[str, Any]:
+    """Extract a graphic or arbitrary rectangular area from the source document as a PNG data URL."""
+    session = _get_session(session_id)
+    if not session:
+        raise HTTPException(status_code=404, detail="Session not found.")
+    bbox = [float(v) for v in json.loads(bbox_json)]
+    ext = session["ext"]
+    if ext == "pdf":
+        png_bytes, w, h = extract_pdf_region_png(session["bytes"], page, bbox, dpi=240)
+    elif ext in IMAGE_EXTS:
+        png_bytes, w, h = extract_image_region_png(session["bytes"], bbox)
+    else:
+        raise HTTPException(status_code=400, detail="Region extraction not supported for DOCX.")
+
+    if remove_bg:
+        im = prepare_overlay_image(png_bytes, remove_white_bg=True)
+        buf = io.BytesIO()
+        im.save(buf, format="PNG")
+        png_bytes = buf.getvalue()
+        w, h = im.width, im.height
+
+    b64 = base64.b64encode(png_bytes).decode("ascii")
+    return {
+        "width": w,
+        "height": h,
+        "data_url": f"data:image/png;base64,{b64}",
+    }
+
+
+@app.post("/api/crop-image-data")
+async def crop_image_data(
+    data_url: str = Form(...),
+    crop_json: str = Form(...),
+) -> dict[str, Any]:
+    """Crop a data URL image using normalized [x0, y0, x1, y1] coordinates."""
+    cx0, cy0, cx1, cy1 = [float(v) for v in json.loads(crop_json)]
+    raw_b64 = data_url.split(",", 1)[1] if "," in data_url else data_url
+    im = Image.open(io.BytesIO(base64.b64decode(raw_b64))).convert("RGBA")
+    w, h = im.size
+    x0 = max(0, min(w - 1, int(round(cx0 * w))))
+    y0 = max(0, min(h - 1, int(round(cy0 * h))))
+    x1 = max(x0 + 1, min(w, int(round(cx1 * w))))
+    y1 = max(y0 + 1, min(h, int(round(cy1 * h))))
+    cropped = im.crop((x0, y0, x1, y1))
+    buf = io.BytesIO()
+    cropped.save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return {
+        "width": cropped.width,
+        "height": cropped.height,
+        "data_url": f"data:image/png;base64,{b64}",
+    }
+
+
 @app.post("/api/generate")
 async def generate_cloned_document(
     session_id: str = Form(...),
     replacements_json: str = Form(...),
     offsets_json: str = Form("{}"),
     graphic_offsets_json: str = Form("{}"),
+    graphic_transforms_json: str = Form("{}"),
     added_texts_json: str = Form("[]"),
     font_overrides_json: str = Form("{}"),
     added_images_json: str = Form("[]"),
     output_format: str = Form("original"),
 ) -> Response:
-    session = SESSIONS.get(session_id)
+    session = _get_session(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session expired or not found.")
 
@@ -191,6 +318,7 @@ async def generate_cloned_document(
         replacements: dict[str, str] = json.loads(replacements_json)
         offsets: dict[str, dict[str, float]] = json.loads(offsets_json)
         graphic_offsets: dict[str, dict[str, float]] = json.loads(graphic_offsets_json)
+        graphic_transforms: dict[str, dict[str, Any]] = json.loads(graphic_transforms_json)
         added_texts: list[dict[str, Any]] = json.loads(added_texts_json)
         font_overrides: dict[str, dict[str, Any]] = json.loads(font_overrides_json)
         added_images: list[dict[str, Any]] = json.loads(added_images_json)
@@ -206,6 +334,7 @@ async def generate_cloned_document(
             replacements,
             offsets=offsets,
             graphic_offsets=graphic_offsets,
+            graphic_transforms=graphic_transforms,
             added_texts=added_texts,
             font_overrides=font_overrides,
             added_images=added_images,
@@ -218,6 +347,7 @@ async def generate_cloned_document(
             replacements,
             offsets=offsets,
             graphic_offsets=graphic_offsets,
+            graphic_transforms=graphic_transforms,
             added_texts=added_texts,
             font_overrides=font_overrides,
             added_images=added_images,
@@ -243,12 +373,13 @@ async def preview_cloned_document(
     replacements_json: str = Form(...),
     offsets_json: str = Form("{}"),
     graphic_offsets_json: str = Form("{}"),
+    graphic_transforms_json: str = Form("{}"),
     added_texts_json: str = Form("[]"),
     font_overrides_json: str = Form("{}"),
     added_images_json: str = Form("[]"),
 ) -> dict[str, Any]:
     """Generate the cloned PDF/Image and return PNG previews so the user can inspect the exact replica."""
-    session = SESSIONS.get(session_id)
+    session = _get_session(session_id)
     if not session:
         raise HTTPException(status_code=404, detail="Session expired or not found.")
 
@@ -259,6 +390,7 @@ async def preview_cloned_document(
     replacements: dict[str, str] = json.loads(replacements_json)
     offsets: dict[str, dict[str, float]] = json.loads(offsets_json)
     graphic_offsets: dict[str, dict[str, float]] = json.loads(graphic_offsets_json)
+    graphic_transforms: dict[str, dict[str, Any]] = json.loads(graphic_transforms_json)
     added_texts: list[dict[str, Any]] = json.loads(added_texts_json)
     font_overrides: dict[str, dict[str, Any]] = json.loads(font_overrides_json)
     added_images: list[dict[str, Any]] = json.loads(added_images_json)
@@ -269,6 +401,7 @@ async def preview_cloned_document(
             replacements,
             offsets=offsets,
             graphic_offsets=graphic_offsets,
+            graphic_transforms=graphic_transforms,
             added_texts=added_texts,
             font_overrides=font_overrides,
             added_images=added_images,
@@ -282,12 +415,12 @@ async def preview_cloned_document(
             replacements,
             offsets=offsets,
             graphic_offsets=graphic_offsets,
+            graphic_transforms=graphic_transforms,
             added_texts=added_texts,
             font_overrides=font_overrides,
             added_images=added_images,
             out_ext="png",
         )
-        import base64
         b64 = base64.b64encode(out_bytes).decode("ascii")
         orig_prev = session["extracted"]["previews"][0]
         return {

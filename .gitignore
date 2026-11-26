@@ -1,5 +1,6 @@
 .venv/
 .packages/
+.sessions/
 __pycache__/
 *.pyc
 demo_docs/

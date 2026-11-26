@@ -555,22 +555,44 @@ def _fit_font_to_box(
     return font, draw.textbbox((0, 0), text, font=font)
 
 
+def extract_image_region_png(img_bytes: bytes, bbox: list[float]) -> tuple[bytes, int, int]:
+    """Extract a crisp PNG crop of a specific region from an image for copy/paste/crop."""
+    pil_orig = Image.open(io.BytesIO(img_bytes)).convert("RGBA")
+    w, h = pil_orig.size
+    x0 = max(0, int(round(bbox[0])))
+    y0 = max(0, int(round(bbox[1])))
+    x1 = min(w, int(round(bbox[2])))
+    y1 = min(h, int(round(bbox[3])))
+    crop = pil_orig.crop((x0, y0, max(x0 + 1, x1), max(y0 + 1, y1)))
+    buf = io.BytesIO()
+    crop.save(buf, format="PNG")
+    return buf.getvalue(), crop.width, crop.height
+
+
 def clone_image(
     img_bytes: bytes,
     replacements: dict[str, str],
     offsets: dict[str, dict[str, float]] | None = None,
     graphic_offsets: dict[str, dict[str, float]] | None = None,
+    graphic_transforms: dict[str, dict[str, Any]] | None = None,
     added_texts: list[dict[str, Any]] | None = None,
     font_overrides: dict[str, dict[str, Any]] | None = None,
     added_images: list[dict[str, Any]] | None = None,
     out_ext: str = "png",
 ) -> bytes:
-    """Clone an image with zero-blur restoration, manual/auto box-fit sizing, added texts, and uploaded signatures."""
+    """Clone an image with zero-blur restoration, graphic remove/crop/resize/move, added texts, and signatures."""
     offsets = offsets or {}
     graphic_offsets = graphic_offsets or {}
+    graphic_transforms = graphic_transforms or {}
     added_texts = added_texts or []
     font_overrides = font_overrides or {}
     added_images = added_images or []
+
+    merged_gfx: dict[str, dict[str, Any]] = {}
+    for gid, off in graphic_offsets.items():
+        merged_gfx[gid] = {"dx": off.get("dx", 0.0), "dy": off.get("dy", 0.0)}
+    for gid, tr in graphic_transforms.items():
+        merged_gfx[gid] = {**merged_gfx.get(gid, {}), **tr}
 
     extracted = extract_image_fields(img_bytes)
     field_map = {f["id"]: f for f in extracted["fields"]}
@@ -579,19 +601,43 @@ def clone_image(
     pil_orig = Image.open(io.BytesIO(img_bytes)).convert("RGB")
     img_np = np.array(pil_orig).copy()
 
-    # 1. Snapshot and cleanly erase moved graphics
-    moved_graphics: list[tuple[Image.Image, int, int]] = []
-    for gid, off in graphic_offsets.items():
-        dx, dy = float(off.get("dx", 0)), float(off.get("dy", 0))
-        if abs(dx) < 1 and abs(dy) < 1:
-            continue
+    # 1. Snapshot and cleanly erase manipulated or deleted graphics
+    placed_graphics: list[tuple[Image.Image, int, int]] = []
+    for gid, tr in merged_gfx.items():
         g = graphic_map.get(gid)
         if not g:
             continue
         gx0, gy0, gx1, gy1 = [int(v) for v in g["bbox"]]
-        crop = pil_orig.crop((gx0, gy0, gx1, gy1))
+        orig_w, orig_h = max(1, gx1 - gx0), max(1, gy1 - gy0)
+        dx, dy = float(tr.get("dx", 0.0)), float(tr.get("dy", 0.0))
+        deleted = bool(tr.get("deleted", False))
+        has_crop = tr.get("crop") is not None and tr.get("crop") != [0.0, 0.0, 1.0, 1.0]
+        has_resize = (
+            (tr.get("width") is not None and abs(float(tr["width"]) - orig_w) >= 1.0)
+            or (tr.get("height") is not None and abs(float(tr["height"]) - orig_h) >= 1.0)
+        )
+        if not (deleted or has_crop or has_resize or abs(dx) >= 1 or abs(dy) >= 1):
+            continue
+
         _fill_box_smooth_edge(img_np, g["bbox"])
-        moved_graphics.append((crop, int(gx0 + dx), int(gy0 + dy)))
+        if deleted:
+            continue
+
+        crop = pil_orig.crop((gx0, gy0, gx1, gy1))
+        if has_crop:
+            cx0, cy0, cx1, cy1 = [float(v) for v in tr["crop"]]
+            cw, ch = crop.size
+            crop = crop.crop((
+                int(round(cx0 * cw)),
+                int(round(cy0 * ch)),
+                max(int(round(cx0 * cw)) + 1, int(round(cx1 * cw))),
+                max(int(round(cy0 * ch)) + 1, int(round(cy1 * ch))),
+            ))
+        tw = max(8, int(round(float(tr.get("width") or crop.width))))
+        th = max(8, int(round(float(tr.get("height") or crop.height))))
+        if (tw, th) != crop.size:
+            crop = crop.resize((tw, th), Image.Resampling.LANCZOS)
+        placed_graphics.append((crop, int(round(gx0 + dx)), int(round(gy0 + dy))))
 
     # 2. Erase old text glyphs & halos if text, position, or font style/size changed
     text_ops: list[tuple[dict[str, Any], str, float, float, dict[str, Any]]] = []
@@ -615,8 +661,8 @@ def clone_image(
 
     pil_out = Image.fromarray(img_np)
 
-    # 3. Paste moved graphics
-    for crop, nx, ny in moved_graphics:
+    # 3. Paste manipulated graphics
+    for crop, nx, ny in placed_graphics:
         pil_out.paste(crop, (nx, ny))
 
     # 4. Draw updated/moved/resized text
