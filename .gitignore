@@ -1,0 +1,5 @@
+.venv/
+.packages/
+__pycache__/
+*.pyc
+demo_docs/
