@@ -14,6 +14,8 @@ const state = {
   activeTab: "original",
   infoDebounceTimer: null,
   previewDebounceTimer: null,
+  undoStack: [],
+  redoStack: [],
 };
 
 const el = {
@@ -27,9 +29,12 @@ const el = {
   mapSummary: document.getElementById("mapSummary"),
   fieldCount: document.getElementById("fieldCount"),
   fieldsList: document.getElementById("fieldsList"),
+  undoBtn: document.getElementById("undoBtn"),
+  redoBtn: document.getElementById("redoBtn"),
   resetFieldsBtn: document.getElementById("resetFieldsBtn"),
   liveAutoToggle: document.getElementById("liveAutoToggle"),
   previewClonedBtn: document.getElementById("previewClonedBtn"),
+  exportFormatSelect: document.getElementById("exportFormatSelect"),
   generateBtn: document.getElementById("generateBtn"),
   previewTabs: document.getElementById("previewTabs"),
   previewStage: document.getElementById("previewStage"),
@@ -51,6 +56,62 @@ function isLiveAutoEnabled() {
   return el.liveAutoToggle ? el.liveAutoToggle.checked : true;
 }
 
+function createSnapshot() {
+  return JSON.stringify({
+    autoReplacements: state.autoReplacements,
+    manualReplacements: state.manualReplacements,
+    offsets: state.offsets,
+    graphicOffsets: state.graphicOffsets,
+    infoText: el.infoTextarea.value,
+  });
+}
+
+function pushHistorySnapshot(prevSnapshot) {
+  if (!state.sessionId) return;
+  const current = createSnapshot();
+  if (prevSnapshot === current) return;
+  state.undoStack.push(prevSnapshot);
+  if (state.undoStack.length > 50) state.undoStack.shift();
+  state.redoStack = [];
+  updateUndoRedoButtons();
+}
+
+function restoreSnapshot(snapJson) {
+  const snap = JSON.parse(snapJson);
+  state.autoReplacements = snap.autoReplacements || {};
+  state.manualReplacements = snap.manualReplacements || {};
+  state.offsets = snap.offsets || {};
+  state.graphicOffsets = snap.graphicOffsets || {};
+  el.infoTextarea.value = snap.infoText || "";
+  renderFields();
+  renderPreview();
+  if (supportsVisualPreview() && isLiveAutoEnabled()) {
+    refreshClonedPreview();
+  }
+  updateUndoRedoButtons();
+}
+
+function undo() {
+  if (!state.undoStack.length) return;
+  state.redoStack.push(createSnapshot());
+  const prev = state.undoStack.pop();
+  restoreSnapshot(prev);
+  setStatus("Undid last change");
+}
+
+function redo() {
+  if (!state.redoStack.length) return;
+  state.undoStack.push(createSnapshot());
+  const next = state.redoStack.pop();
+  restoreSnapshot(next);
+  setStatus("Redid change");
+}
+
+function updateUndoRedoButtons() {
+  if (el.undoBtn) el.undoBtn.disabled = state.undoStack.length === 0;
+  if (el.redoBtn) el.redoBtn.disabled = state.redoStack.length === 0;
+}
+
 function applyLoadedDocument(data) {
   state.sessionId = data.session_id;
   state.filename = data.filename;
@@ -65,13 +126,17 @@ function applyLoadedDocument(data) {
   state.originalPreviews = data.previews || [];
   state.clonedPreviews = [];
   state.activeTab = "original";
+  state.undoStack = [];
+  state.redoStack = [];
 
   el.docFileLabel.textContent = `Loaded: ${data.filename} (${state.ext.toUpperCase()})`;
   el.autoMapBtn.disabled = false;
   el.resetFieldsBtn.disabled = false;
   el.generateBtn.disabled = false;
+  el.exportFormatSelect.disabled = false;
   el.previewClonedBtn.disabled = !supportsVisualPreview();
   el.mapSummary.textContent = "";
+  updateUndoRedoButtons();
 
   renderFields();
   renderPreview();
@@ -97,11 +162,13 @@ async function uploadDocFile(file) {
 
 async function runAutoMap(infoFile = null, forcePreview = false) {
   if (!state.sessionId) return;
+  const prevSnap = createSnapshot();
 
   const rawText = el.infoTextarea.value.trim();
   if (!rawText && !infoFile) {
     state.autoReplacements = {};
     el.mapSummary.textContent = "";
+    pushHistorySnapshot(prevSnap);
     renderFields();
     if (forcePreview || isLiveAutoEnabled()) schedulePreviewUpdate();
     return;
@@ -120,6 +187,7 @@ async function runAutoMap(infoFile = null, forcePreview = false) {
   if (!res.ok) {
     state.autoReplacements = {};
     el.mapSummary.textContent = data.detail || "No valid Key: Value pairs found.";
+    pushHistorySnapshot(prevSnap);
     renderFields();
     if (forcePreview || isLiveAutoEnabled()) schedulePreviewUpdate();
     setStatus("Waiting for valid info");
@@ -130,6 +198,7 @@ async function runAutoMap(infoFile = null, forcePreview = false) {
   for (const prop of data.proposals) {
     state.autoReplacements[prop.field_id] = prop.new_text;
   }
+  pushHistorySnapshot(prevSnap);
 
   el.mapSummary.textContent = `Mapped ${data.mapped_count} of ${data.parsed_count} info entries.`;
   renderFields();
@@ -185,6 +254,10 @@ function renderFields() {
     `;
 
     const input = row.querySelector("input");
+    let preEditSnap = null;
+    input.addEventListener("focus", () => {
+      preEditSnap = createSnapshot();
+    });
     input.addEventListener("input", (e) => {
       const val = e.target.value;
       if (val === f.text && state.autoReplacements[f.id] === undefined) {
@@ -199,6 +272,12 @@ function renderFields() {
       }
       updateOverlayHighlight(f.id);
       schedulePreviewUpdate();
+    });
+    input.addEventListener("blur", () => {
+      if (preEditSnap !== null) {
+        pushHistorySnapshot(preEditSnap);
+        preEditSnap = null;
+      }
     });
 
     el.fieldsList.appendChild(row);
@@ -224,6 +303,7 @@ function makeDraggable(overlayEl, item, pageInfo, offsetMap, onClickNoDrag) {
     const startX = e.clientX;
     const startY = e.clientY;
     const prevOff = offsetMap[item.id] || { dx: 0, dy: 0 };
+    const preDragSnap = createSnapshot();
     const [x0, y0] = item.bbox;
     let moved = false;
 
@@ -261,6 +341,7 @@ function makeDraggable(overlayEl, item, pageInfo, offsetMap, onClickNoDrag) {
         dx: Number((prevOff.dx + dxPx * scaleX).toFixed(2)),
         dy: Number((prevOff.dy + dyPx * scaleY).toFixed(2)),
       };
+      pushHistorySnapshot(preDragSnap);
       overlayEl.classList.add("modified");
       setStatus(`Moved ${item.id} - ${isLiveAutoEnabled() ? "updating preview..." : "click Update Preview"}`);
       schedulePreviewUpdate();
@@ -286,7 +367,7 @@ function renderPreview() {
 
   if (!previews.length) {
     if (state.fileType === "docx") {
-      el.previewStage.innerHTML = `<div class="empty-state">DOCX loaded (${escapeHtml(state.filename)}).<br/>Edit fields on the left and click <strong>Generate and Download</strong> to download your cloned .docx with all logos and styles preserved.</div>`;
+      el.previewStage.innerHTML = `<div class="empty-state">DOCX loaded (${escapeHtml(state.filename)}).<br/>Edit fields on the left and click <strong>Generate and Download</strong> to download in your chosen format.</div>`;
     } else {
       el.previewStage.innerHTML = `<div class="empty-state">Document preview will appear here after upload.</div>`;
     }
@@ -382,12 +463,14 @@ async function refreshClonedPreview() {
 
 async function generateAndDownload() {
   if (!state.sessionId) return;
+  const targetFmt = el.exportFormatSelect ? el.exportFormatSelect.value : "original";
   setStatus("Generating cloned document...");
   const fd = new FormData();
   fd.append("session_id", state.sessionId);
   fd.append("replacements_json", JSON.stringify(getEffectiveReplacements()));
   fd.append("offsets_json", JSON.stringify(state.offsets));
   fd.append("graphic_offsets_json", JSON.stringify(state.graphicOffsets));
+  fd.append("output_format", targetFmt);
 
   const res = await fetch("/api/generate", { method: "POST", body: fd });
   if (!res.ok) {
@@ -399,13 +482,14 @@ async function generateAndDownload() {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   const stem = state.filename.replace(/\.[^.]+$/, "");
+  const outExt = targetFmt === "original" ? state.ext : targetFmt;
   a.href = url;
-  a.download = `${stem}_cloned.${state.ext}`;
+  a.download = `${stem}_cloned.${outExt}`;
   document.body.appendChild(a);
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
-  setStatus("Downloaded cloned document");
+  setStatus(`Downloaded ${stem}_cloned.${outExt}`);
 }
 
 function escapeHtml(s) {
@@ -458,7 +542,11 @@ el.previewClonedBtn.addEventListener("click", async () => {
 });
 el.generateBtn.addEventListener("click", () => generateAndDownload());
 
+el.undoBtn.addEventListener("click", () => undo());
+el.redoBtn.addEventListener("click", () => redo());
+
 el.resetFieldsBtn.addEventListener("click", () => {
+  const prevSnap = createSnapshot();
   state.autoReplacements = {};
   state.manualReplacements = {};
   state.offsets = {};
@@ -467,6 +555,7 @@ el.resetFieldsBtn.addEventListener("click", () => {
   state.activeTab = "original";
   el.infoTextarea.value = "";
   el.mapSummary.textContent = "";
+  pushHistorySnapshot(prevSnap);
   renderFields();
   renderPreview();
   setStatus("Reset all fields and positions");
@@ -477,4 +566,22 @@ el.previewTabs.querySelectorAll(".tab-btn").forEach((btn) => {
     state.activeTab = btn.dataset.tab;
     renderPreview();
   });
+});
+
+// Keyboard shortcuts: Ctrl+Z (Undo) and Ctrl+Y / Ctrl+Shift+Z (Redo)
+document.addEventListener("keydown", (e) => {
+  const mod = e.ctrlKey || e.metaKey;
+  if (!mod) return;
+  const key = e.key.toLowerCase();
+  if (key === "z" && !e.shiftKey) {
+    if (state.undoStack.length > 0) {
+      e.preventDefault();
+      undo();
+    }
+  } else if (key === "y" || (key === "z" && e.shiftKey)) {
+    if (state.redoStack.length > 0) {
+      e.preventDefault();
+      redo();
+    }
+  }
 });

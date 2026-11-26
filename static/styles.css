@@ -57,26 +57,25 @@ body {
 .brand {
   display: flex;
   align-items: center;
-  gap: 16px;
+  gap: 14px;
 }
 
-.brand-logo-wrap {
-  width: 46px;
-  height: 46px;
-  border-radius: 14px;
-  background: var(--clay-recessed);
-  box-shadow: var(--clay-inset);
-  display: grid;
-  place-items: center;
-  padding: 8px;
-  flex-shrink: 0;
+.brand-link {
+  text-decoration: none;
+  color: inherit;
 }
 
 .brand-logo {
-  width: 100%;
-  height: 100%;
+  width: 34px;
+  height: 34px;
   object-fit: contain;
   display: block;
+  flex-shrink: 0;
+}
+
+.footer-link {
+  text-decoration: none;
+  color: inherit;
 }
 
 .topbar h1 {
@@ -319,7 +318,7 @@ textarea:focus,
   font-size: 12.5px;
 }
 
-/* Clay Buttons */
+/* Clay Buttons (matte, no glowing focus/active effects) */
 .clay-btn {
   border: 1px solid var(--border-subtle);
   border-radius: 12px;
@@ -333,12 +332,23 @@ textarea:focus,
   justify-content: center;
   gap: 6px;
   text-decoration: none;
-  box-shadow: var(--clay-btn-shadow);
-  transition: transform 0.12s, background 0.15s, opacity 0.15s;
+  outline: none;
+  box-shadow: 4px 4px 10px rgba(0, 0, 0, 0.38);
+  transition: transform 0.1s, background 0.15s, opacity 0.15s;
+}
+
+.clay-btn:focus,
+.clay-btn:focus-visible,
+.tab-btn:focus,
+.tab-btn:focus-visible,
+.clay-select:focus {
+  outline: none;
+  box-shadow: 4px 4px 10px rgba(0, 0, 0, 0.38);
 }
 
 .clay-btn:active:not(:disabled) {
   transform: translateY(1px);
+  box-shadow: 2px 2px 6px rgba(0, 0, 0, 0.42);
 }
 
 .clay-btn:disabled {
@@ -355,7 +365,7 @@ textarea:focus,
 .clay-btn-primary {
   background: var(--accent-solid);
   color: var(--accent-ink);
-  border-color: rgba(255, 255, 255, 0.15);
+  border-color: transparent;
 }
 
 .clay-btn-primary:hover:not(:disabled) {
@@ -379,6 +389,25 @@ textarea:focus,
 .clay-btn-ghost:hover:not(:disabled) {
   color: var(--text-primary);
   background: var(--clay-raised);
+}
+
+.clay-select {
+  background: var(--clay-recessed);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
+  padding: 9px 12px;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  outline: none;
+  box-shadow: var(--clay-inset);
+}
+
+.clay-select:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 /* Detected Fields */

@@ -11,6 +11,7 @@ from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+from app.converter import convert_output
 from app.demo_generator import ensure_demo_files
 from app.docx_engine import clone_docx, extract_docx_fields
 from app.image_engine import clone_image, extract_image_fields
@@ -152,6 +153,7 @@ async def generate_cloned_document(
     replacements_json: str = Form(...),
     offsets_json: str = Form("{}"),
     graphic_offsets_json: str = Form("{}"),
+    output_format: str = Form("original"),
 ) -> Response:
     session = SESSIONS.get(session_id)
     if not session:
@@ -168,21 +170,19 @@ async def generate_cloned_document(
     orig_bytes = session["bytes"]
 
     if ext == "pdf":
-        out_bytes = clone_pdf(orig_bytes, replacements, offsets=offsets, graphic_offsets=graphic_offsets)
-        media_type = "application/pdf"
+        cloned_bytes = clone_pdf(orig_bytes, replacements, offsets=offsets, graphic_offsets=graphic_offsets)
     elif ext == "docx":
-        out_bytes = clone_docx(orig_bytes, replacements)
-        media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        cloned_bytes = clone_docx(orig_bytes, replacements)
     elif ext in IMAGE_EXTS:
-        out_bytes = clone_image(
-            orig_bytes, replacements, offsets=offsets, graphic_offsets=graphic_offsets, out_ext=ext
+        cloned_bytes = clone_image(
+            orig_bytes, replacements, offsets=offsets, graphic_offsets=graphic_offsets, out_ext="png" if output_format != ext else ext
         )
-        media_type = "image/jpeg" if ext in ("jpg", "jpeg") else "image/png"
     else:
         raise HTTPException(status_code=400, detail="Unsupported document type.")
 
+    out_bytes, media_type, final_ext = convert_output(cloned_bytes, ext, output_format)
     stem = session["filename"].rsplit(".", 1)[0]
-    out_name = f"{stem}_cloned.{ext}"
+    out_name = f"{stem}_cloned.{final_ext}"
 
     return Response(
         content=out_bytes,

@@ -4,19 +4,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Vertiq Document Cloner — Vertiq Technologies Private Limited</title>
+  <link rel="icon" type="image/png" href="/static/assets/vertiq-icon.png" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">
-      <div class="brand-logo-wrap">
-        <img src="/static/assets/vertiq-icon.png" alt="Vertiq Logo" class="brand-logo" />
-      </div>
-      <div>
-        <h1>Vertiq Document Cloner</h1>
-        <p class="subtitle">In-place PDF, DOCX, and image cloning with preserved logos, seals, and layout</p>
-      </div>
-    </div>
+    <a href="https://www.thevertiq.in/" target="_blank" rel="noopener noreferrer" class="brand brand-link">
+      <img src="/static/assets/vertiq-icon.png" alt="Vertiq Logo" class="brand-logo" />
+      <h1>Vertiq Document Cloner</h1>
+    </a>
     <div class="topbar-status">
       <span id="statusBadge" class="status-text">Ready</span>
     </div>
@@ -107,7 +103,11 @@
               <span class="step-badge">F</span>
               <h2>Detected Fields (<span id="fieldCount">0</span>)</h2>
             </div>
-            <button id="resetFieldsBtn" class="clay-btn clay-btn-ghost clay-btn-sm" disabled>Reset All</button>
+            <div class="row-gap">
+              <button id="undoBtn" class="clay-btn clay-btn-ghost clay-btn-sm" title="Undo (Ctrl+Z)" disabled>Undo</button>
+              <button id="redoBtn" class="clay-btn clay-btn-ghost clay-btn-sm" title="Redo (Ctrl+Y)" disabled>Redo</button>
+              <button id="resetFieldsBtn" class="clay-btn clay-btn-ghost clay-btn-sm" disabled>Reset All</button>
+            </div>
           </div>
           <p class="muted small-note">Edit any field below or click directly on the document preview.</p>
           <div id="fieldsList" class="fields-list">
@@ -130,6 +130,13 @@
                 <span>Live Auto-Update</span>
               </label>
               <button id="previewClonedBtn" class="clay-btn clay-btn-secondary" disabled>Update Preview</button>
+              <select id="exportFormatSelect" class="clay-select" title="Choose download format" disabled>
+                <option value="original">Original Format</option>
+                <option value="pdf">PDF (.pdf)</option>
+                <option value="docx">Word (.docx)</option>
+                <option value="png">PNG (.png)</option>
+                <option value="jpg">JPG (.jpg)</option>
+              </select>
               <button id="generateBtn" class="clay-btn clay-btn-primary" disabled>Generate and Download</button>
             </div>
           </div>
@@ -148,11 +155,11 @@
   </main>
 
   <footer class="site-footer">
-    <div class="footer-inner">
+    <a href="https://www.thevertiq.in/" target="_blank" rel="noopener noreferrer" class="footer-inner footer-link">
       <img src="/static/assets/vertiq-wordmark.png" alt="Vertiq Technologies Private Limited" class="footer-logo" />
       <span class="footer-divider"></span>
       <p class="footer-text">A product of Vertiq Technologies Private Limited</p>
-    </div>
+    </a>
   </footer>
 
   <script src="/static/app.js"></script>
