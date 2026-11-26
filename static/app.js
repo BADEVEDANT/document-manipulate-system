@@ -3,13 +3,17 @@ const state = {
   filename: "",
   fileType: "", // "pdf" | "docx" | "image"
   ext: "",
+  themeFamily: "serif",
   fields: [],
   graphics: [],
   autoReplacements: {},   // field_id -> new_text
   manualReplacements: {}, // field_id -> new_text
-  offsets: {},            // field_id -> {dx, dy} in doc units (PDF pts or image px)
-  graphicOffsets: {},     // graphic_id -> {dx, dy} in doc units
+  fontOverrides: {},      // field_id -> {font_size?, font_family?, is_bold?}
+  selectedFieldIds: new Set(),
+  offsets: {},            // field_id -> {dx, dy}
+  graphicOffsets: {},     // graphic_id -> {dx, dy}
   addedTexts: [],         // [{id, page, text, x, y, font_size, family, bold, italic, color_hex}]
+  addedImages: [],        // [{id, page, name, data_url, x, y, width, height, remove_bg}]
   originalPreviews: [],
   clonedPreviews: [],
   activeTab: "original",
@@ -34,9 +38,20 @@ const el = {
   mapSummary: document.getElementById("mapSummary"),
   fieldCount: document.getElementById("fieldCount"),
   fieldsList: document.getElementById("fieldsList"),
+  bulkBar: document.getElementById("bulkBar"),
+  bulkCount: document.getElementById("bulkCount"),
+  bulkMinusBtn: document.getElementById("bulkMinusBtn"),
+  bulkPlusBtn: document.getElementById("bulkPlusBtn"),
+  bulkSyncSizeBtn: document.getElementById("bulkSyncSizeBtn"),
+  bulkFontSelect: document.getElementById("bulkFontSelect"),
+  bulkClearBtn: document.getElementById("bulkClearBtn"),
   addedCount: document.getElementById("addedCount"),
   addedTextsList: document.getElementById("addedTextsList"),
   addTextBtn: document.getElementById("addTextBtn"),
+  addedImgCount: document.getElementById("addedImgCount"),
+  addedImagesList: document.getElementById("addedImagesList"),
+  sigFileInput: document.getElementById("sigFileInput"),
+  sigRemoveBgToggle: document.getElementById("sigRemoveBgToggle"),
   undoBtn: document.getElementById("undoBtn"),
   redoBtn: document.getElementById("redoBtn"),
   resetFieldsBtn: document.getElementById("resetFieldsBtn"),
@@ -85,9 +100,11 @@ function createSnapshot() {
   return JSON.stringify({
     autoReplacements: state.autoReplacements,
     manualReplacements: state.manualReplacements,
+    fontOverrides: state.fontOverrides,
     offsets: state.offsets,
     graphicOffsets: state.graphicOffsets,
     addedTexts: state.addedTexts,
+    addedImages: state.addedImages,
     infoText: el.infoTextarea.value,
   });
 }
@@ -106,12 +123,15 @@ function restoreSnapshot(snapJson) {
   const snap = JSON.parse(snapJson);
   state.autoReplacements = snap.autoReplacements || {};
   state.manualReplacements = snap.manualReplacements || {};
+  state.fontOverrides = snap.fontOverrides || {};
   state.offsets = snap.offsets || {};
   state.graphicOffsets = snap.graphicOffsets || {};
   state.addedTexts = snap.addedTexts || [];
+  state.addedImages = snap.addedImages || [];
   el.infoTextarea.value = snap.infoText || "";
   renderFields();
   renderAddedTexts();
+  renderAddedImages();
   renderPreview();
   if (supportsVisualPreview() && isLiveAutoEnabled()) {
     refreshClonedPreview();
@@ -140,18 +160,29 @@ function updateUndoRedoButtons() {
   if (el.redoBtn) el.redoBtn.disabled = state.redoStack.length === 0;
 }
 
+function updateBulkBar() {
+  const n = state.selectedFieldIds.size;
+  if (!el.bulkBar) return;
+  el.bulkBar.classList.toggle("hidden", n === 0);
+  el.bulkCount.textContent = `${n} selected`;
+}
+
 function applyLoadedDocument(data) {
   state.sessionId = data.session_id;
   state.filename = data.filename;
   state.fileType = data.file_type;
   state.ext = data.ext || data.filename.split(".").pop().toLowerCase();
+  state.themeFamily = data.theme_family || "serif";
   state.fields = data.fields || [];
   state.graphics = data.graphics || [];
   state.autoReplacements = {};
   state.manualReplacements = {};
+  state.fontOverrides = {};
+  state.selectedFieldIds = new Set();
   state.offsets = {};
   state.graphicOffsets = {};
   state.addedTexts = [];
+  state.addedImages = [];
   state.originalPreviews = data.previews || [];
   state.clonedPreviews = [];
   state.activeTab = "original";
@@ -164,14 +195,17 @@ function applyLoadedDocument(data) {
   el.generateBtn.disabled = false;
   el.exportFormatSelect.disabled = false;
   el.addTextBtn.disabled = !supportsVisualPreview();
+  el.sigFileInput.disabled = !supportsVisualPreview();
   el.previewClonedBtn.disabled = !supportsVisualPreview();
   el.mapSummary.textContent = "";
   updateUndoRedoButtons();
+  updateBulkBar();
 
   renderFields();
   renderAddedTexts();
+  renderAddedImages();
   renderPreview();
-  setStatus(`Ready - ${state.fields.length} fields, ${state.graphics.length} graphics`);
+  setStatus(`Ready - ${state.fields.length} fields, ${state.graphics.length} graphics (theme: ${state.themeFamily})`);
 }
 
 async function uploadDocFile(file) {
@@ -266,6 +300,13 @@ function schedulePreviewUpdate() {
   }, 320);
 }
 
+function setFieldFontOverride(fieldId, patch) {
+  const f = state.fields.find((x) => x.id === fieldId);
+  if (!f) return;
+  const cur = state.fontOverrides[fieldId] || {};
+  state.fontOverrides[fieldId] = { ...cur, ...patch };
+}
+
 function renderFields() {
   el.fieldCount.textContent = state.fields.length;
   if (!state.fields.length) {
@@ -277,24 +318,69 @@ function renderFields() {
   el.fieldsList.innerHTML = "";
   for (const f of state.fields) {
     const currentVal = effective[f.id] ?? f.text;
-    const isModified = currentVal !== f.text || Boolean(state.offsets[f.id]);
+    const ov = state.fontOverrides[f.id] || {};
+    const curSize = Math.round(ov.font_size ?? f.font_size ?? 14);
+    const curFam = ov.font_family || "auto";
+    const isModified = currentVal !== f.text || Boolean(state.offsets[f.id]) || Boolean(state.fontOverrides[f.id]);
+    const isChecked = state.selectedFieldIds.has(f.id);
 
     const row = document.createElement("div");
     row.className = `field-row ${isModified ? "modified" : ""}`;
     row.dataset.fieldId = f.id;
 
     const labelText = f.label_hint ? f.label_hint : `Field ${f.id}`;
-    const metaText = f.entity_type !== "text" ? f.entity_type : (f.font_size ? `${f.font_size}pt` : "text");
 
     row.innerHTML = `
       <div class="field-meta">
-        <span class="field-label">${escapeHtml(labelText)}</span>
-        <span class="field-meta-info">${escapeHtml(metaText)}</span>
+        <div class="field-meta-left">
+          <input type="checkbox" class="field-select-chk" ${isChecked ? "checked" : ""} title="Select for bulk resize/style" />
+          <span class="field-label">${escapeHtml(labelText)}</span>
+        </div>
+        <div class="field-size-controls">
+          <select class="field-font-select" title="Font family">
+            <option value="auto" ${curFam === "auto" ? "selected" : ""}>Auto</option>
+            <option value="serif" ${curFam === "serif" ? "selected" : ""}>Serif</option>
+            <option value="script" ${curFam === "script" ? "selected" : ""}>Script</option>
+            <option value="sans" ${curFam === "sans" ? "selected" : ""}>Sans</option>
+          </select>
+          <button type="button" class="clay-btn clay-btn-ghost clay-btn-xs size-minus" title="Decrease font size">-</button>
+          <input type="number" class="field-size-input" min="6" max="300" value="${curSize}" title="Font size" />
+          <button type="button" class="clay-btn clay-btn-ghost clay-btn-xs size-plus" title="Increase font size">+</button>
+        </div>
       </div>
       <input class="field-input" type="text" value="${escapeAttr(currentVal)}" />
     `;
 
-    const input = row.querySelector("input");
+    row.querySelector(".field-select-chk").addEventListener("change", (e) => {
+      if (e.target.checked) state.selectedFieldIds.add(f.id);
+      else state.selectedFieldIds.delete(f.id);
+      updateBulkBar();
+    });
+
+    const sizeInput = row.querySelector(".field-size-input");
+    const applySize = (newSz) => {
+      const clamped = Math.max(6, Math.min(300, Math.round(newSz)));
+      const snap = createSnapshot();
+      setFieldFontOverride(f.id, { font_size: clamped });
+      sizeInput.value = clamped;
+      row.classList.add("modified");
+      pushHistorySnapshot(snap);
+      schedulePreviewUpdate();
+    };
+
+    row.querySelector(".size-minus").addEventListener("click", () => applySize((Number(sizeInput.value) || curSize) - 2));
+    row.querySelector(".size-plus").addEventListener("click", () => applySize((Number(sizeInput.value) || curSize) + 2));
+    sizeInput.addEventListener("change", (e) => applySize(Number(e.target.value) || curSize));
+
+    row.querySelector(".field-font-select").addEventListener("change", (e) => {
+      const snap = createSnapshot();
+      setFieldFontOverride(f.id, { font_family: e.target.value });
+      row.classList.add("modified");
+      pushHistorySnapshot(snap);
+      schedulePreviewUpdate();
+    });
+
+    const input = row.querySelector(".field-input");
     let preEditSnap = null;
     input.addEventListener("focus", () => {
       preEditSnap = createSnapshot();
@@ -303,14 +389,13 @@ function renderFields() {
       const val = e.target.value;
       if (val === f.text && state.autoReplacements[f.id] === undefined) {
         delete state.manualReplacements[f.id];
-        row.classList.remove("modified");
       } else if (val === state.autoReplacements[f.id]) {
         delete state.manualReplacements[f.id];
-        row.classList.toggle("modified", val !== f.text);
       } else {
         state.manualReplacements[f.id] = val;
-        row.classList.toggle("modified", val !== f.text);
       }
+      const mod = (val !== f.text) || Boolean(state.offsets[f.id]) || Boolean(state.fontOverrides[f.id]);
+      row.classList.toggle("modified", mod);
       updateOverlayHighlight(f.id);
       schedulePreviewUpdate();
     });
@@ -338,7 +423,7 @@ function addCustomTextAt(page, x, y) {
     x: Number(x.toFixed(1)),
     y: Number(y.toFixed(1)),
     font_size: defaultFs,
-    family: "sans",
+    family: state.themeFamily || "serif",
     bold: false,
     italic: false,
     color_hex: "#1e293b",
@@ -365,14 +450,16 @@ function renderAddedTexts() {
       <input class="field-input added-txt-inp" type="text" value="${escapeAttr(item.text)}" placeholder="Enter text..." />
       <div class="added-row-controls">
         <select class="added-mini-select added-fam">
-          <option value="sans" ${item.family === "sans" ? "selected" : ""}>Sans</option>
           <option value="serif" ${item.family === "serif" ? "selected" : ""}>Serif</option>
           <option value="script" ${item.family === "script" ? "selected" : ""}>Script</option>
+          <option value="sans" ${item.family === "sans" ? "selected" : ""}>Sans</option>
         </select>
-        <input class="added-mini-num added-size" type="number" min="8" max="240" value="${item.font_size}" title="Font size" />
+        <button type="button" class="clay-btn clay-btn-ghost clay-btn-xs added-minus">-</button>
+        <input class="added-mini-num added-size" type="number" min="6" max="300" value="${item.font_size}" title="Font size" />
+        <button type="button" class="clay-btn clay-btn-ghost clay-btn-xs added-plus">+</button>
         <input class="added-color-input added-clr" type="color" value="${item.color_hex}" title="Text color" />
         <label class="toggle-label"><input type="checkbox" class="added-bold" ${item.bold ? "checked" : ""} /> Bold</label>
-        <button class="clay-btn clay-btn-ghost clay-btn-sm added-del" type="button" title="Remove">Remove</button>
+        <button class="clay-btn clay-btn-ghost clay-btn-sm added-del" type="button">Remove</button>
       </div>
     `;
 
@@ -388,17 +475,22 @@ function renderAddedTexts() {
       if (preSnap !== null) { pushHistorySnapshot(preSnap); preSnap = null; }
     });
 
-    row.querySelector(".added-fam").addEventListener("change", (e) => {
+    const sizeInp = row.querySelector(".added-size");
+    const setAddedSize = (ns) => {
       const snap = createSnapshot();
-      item.family = e.target.value;
+      item.font_size = Math.max(6, Math.min(300, Math.round(ns)));
+      sizeInp.value = item.font_size;
       pushHistorySnapshot(snap);
       if (state.activeTab === "original") renderPreview();
       schedulePreviewUpdate();
-    });
+    };
+    row.querySelector(".added-minus").addEventListener("click", () => setAddedSize(item.font_size - 2));
+    row.querySelector(".added-plus").addEventListener("click", () => setAddedSize(item.font_size + 2));
+    sizeInp.addEventListener("change", (e) => setAddedSize(Number(e.target.value) || 16));
 
-    row.querySelector(".added-size").addEventListener("change", (e) => {
+    row.querySelector(".added-fam").addEventListener("change", (e) => {
       const snap = createSnapshot();
-      item.font_size = Math.max(8, Number(e.target.value) || 16);
+      item.family = e.target.value;
       pushHistorySnapshot(snap);
       if (state.activeTab === "original") renderPreview();
       schedulePreviewUpdate();
@@ -431,13 +523,113 @@ function renderAddedTexts() {
   }
 }
 
+function renderAddedImages() {
+  el.addedImgCount.textContent = state.addedImages.length;
+  if (!state.addedImages.length) {
+    el.addedImagesList.innerHTML = `<div class="empty-state-compact">Upload a signature or stamp image to place and resize it on the document.</div>`;
+    return;
+  }
+
+  el.addedImagesList.innerHTML = "";
+  for (const sig of state.addedImages) {
+    const row = document.createElement("div");
+    row.className = "added-row";
+    row.innerHTML = `
+      <div class="field-meta">
+        <span class="field-label">${escapeHtml(sig.name)}</span>
+        <button class="clay-btn clay-btn-ghost clay-btn-sm sig-del" type="button">Remove</button>
+      </div>
+      <div class="added-row-controls">
+        <span class="muted">Width:</span>
+        <input class="added-mini-num sig-w" type="number" min="16" max="2000" value="${Math.round(sig.width)}" />
+        <span class="muted">Height:</span>
+        <input class="added-mini-num sig-h" type="number" min="16" max="2000" value="${Math.round(sig.height)}" />
+      </div>
+    `;
+
+    row.querySelector(".sig-w").addEventListener("change", (e) => {
+      const snap = createSnapshot();
+      const nw = Math.max(16, Number(e.target.value) || sig.width);
+      const ratio = sig.height / Math.max(1, sig.width);
+      sig.width = nw;
+      sig.height = Math.max(16, Math.round(nw * ratio));
+      pushHistorySnapshot(snap);
+      renderAddedImages();
+      renderPreview();
+      schedulePreviewUpdate();
+    });
+
+    row.querySelector(".sig-h").addEventListener("change", (e) => {
+      const snap = createSnapshot();
+      sig.height = Math.max(16, Number(e.target.value) || sig.height);
+      pushHistorySnapshot(snap);
+      renderPreview();
+      schedulePreviewUpdate();
+    });
+
+    row.querySelector(".sig-del").addEventListener("click", () => {
+      const snap = createSnapshot();
+      state.addedImages = state.addedImages.filter((x) => x.id !== sig.id);
+      pushHistorySnapshot(snap);
+      renderAddedImages();
+      renderPreview();
+      schedulePreviewUpdate();
+    });
+
+    el.addedImagesList.appendChild(row);
+  }
+}
+
+async function handleSignatureUpload(file) {
+  if (!state.sessionId || !supportsVisualPreview()) return;
+  setLoading(true, `Preparing ${file.name}...`);
+  try {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("remove_bg", el.sigRemoveBgToggle.checked ? "true" : "false");
+    const res = await fetch("/api/prepare-signature", { method: "POST", body: fd });
+    const data = await res.json();
+    if (!res.ok) {
+      alert(data.detail || "Could not process image.");
+      return;
+    }
+
+    const pageInfo = state.originalPreviews[0];
+    const targetW = Math.min(pageInfo.width * 0.25, Math.max(80, data.width));
+    const scale = targetW / Math.max(1, data.width);
+    const targetH = Math.max(24, data.height * scale);
+
+    const prevSnap = createSnapshot();
+    state.addedImages.push({
+      id: `sig_${Date.now()}`,
+      page: pageInfo.page,
+      name: data.name,
+      data_url: data.data_url,
+      x: Number((pageInfo.width * 0.62).toFixed(1)),
+      y: Number((pageInfo.height * 0.72).toFixed(1)),
+      width: Number(targetW.toFixed(1)),
+      height: Number(targetH.toFixed(1)),
+      remove_bg: el.sigRemoveBgToggle.checked,
+    });
+    pushHistorySnapshot(prevSnap);
+    renderAddedImages();
+    renderPreview();
+    schedulePreviewUpdate();
+    setStatus("Signature added - drag to move or use corner handle to resize");
+  } finally {
+    setLoading(false);
+  }
+}
+
 function updateOverlayHighlight(fieldId) {
   const overlay = el.previewStage.querySelector(`[data-overlay-id="${fieldId}"]`);
   if (!overlay) return;
   const f = state.fields.find((x) => x.id === fieldId);
   const effective = getEffectiveReplacements();
   const modified =
-    (f && effective[fieldId] !== undefined && effective[fieldId] !== f.text) || Boolean(state.offsets[fieldId]);
+    (f && effective[fieldId] !== undefined && effective[fieldId] !== f.text) ||
+    Boolean(state.offsets[fieldId]) ||
+    Boolean(state.fontOverrides[fieldId]);
   overlay.classList.toggle("modified", Boolean(modified));
 }
 
@@ -541,6 +733,85 @@ function makeAddedTextDraggable(overlayEl, item, pageInfo) {
   });
 }
 
+function makeSignatureInteractive(overlayEl, handleEl, sig, pageInfo) {
+  overlayEl.addEventListener("mousedown", (e) => {
+    if (e.target === handleEl || e.button !== 0) return;
+    e.preventDefault();
+    const wrapper = overlayEl.parentElement;
+    const rect = wrapper.getBoundingClientRect();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origX = sig.x;
+    const origY = sig.y;
+    const preSnap = createSnapshot();
+    let moved = false;
+    overlayEl.classList.add("dragging");
+
+    function onMove(ev) {
+      const dxPx = ev.clientX - startX;
+      const dyPx = ev.clientY - startY;
+      if (Math.abs(dxPx) > 2 || Math.abs(dyPx) > 2) moved = true;
+      const nx = Math.max(0, origX + dxPx * (pageInfo.width / rect.width));
+      const ny = Math.max(0, origY + dyPx * (pageInfo.height / rect.height));
+      overlayEl.style.left = `${(nx / pageInfo.width) * 100}%`;
+      overlayEl.style.top = `${(ny / pageInfo.height) * 100}%`;
+    }
+
+    function onUp(ev) {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      overlayEl.classList.remove("dragging");
+      if (!moved) return;
+      const dxPx = ev.clientX - startX;
+      const dyPx = ev.clientY - startY;
+      sig.x = Number(Math.max(0, origX + dxPx * (pageInfo.width / rect.width)).toFixed(1));
+      sig.y = Number(Math.max(0, origY + dyPx * (pageInfo.height / rect.height)).toFixed(1));
+      pushHistorySnapshot(preSnap);
+      schedulePreviewUpdate();
+    }
+
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+  });
+
+  handleEl.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const wrapper = overlayEl.parentElement;
+    const rect = wrapper.getBoundingClientRect();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origW = sig.width;
+    const origH = sig.height;
+    const preSnap = createSnapshot();
+
+    function onMove(ev) {
+      const dxPx = ev.clientX - startX;
+      const dyPx = ev.clientY - startY;
+      const nw = Math.max(20, origW + dxPx * (pageInfo.width / rect.width));
+      const nh = Math.max(16, origH + dyPx * (pageInfo.height / rect.height));
+      overlayEl.style.width = `${(nw / pageInfo.width) * 100}%`;
+      overlayEl.style.height = `${(nh / pageInfo.height) * 100}%`;
+    }
+
+    function onUp(ev) {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      const dxPx = ev.clientX - startX;
+      const dyPx = ev.clientY - startY;
+      sig.width = Number(Math.max(20, origW + dxPx * (pageInfo.width / rect.width)).toFixed(1));
+      sig.height = Number(Math.max(16, origH + dyPx * (pageInfo.height / rect.height)).toFixed(1));
+      pushHistorySnapshot(preSnap);
+      renderAddedImages();
+      schedulePreviewUpdate();
+    }
+
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+  });
+}
+
 function renderPreview() {
   const showCloned = state.activeTab === "cloned" && state.clonedPreviews.length > 0;
   const previews = showCloned ? state.clonedPreviews : state.originalPreviews;
@@ -569,7 +840,6 @@ function renderPreview() {
     const wrapper = document.createElement("div");
     wrapper.className = "page-wrapper";
 
-    // Enable drag-and-drop new text placement directly onto any page
     wrapper.addEventListener("dragover", (e) => {
       if (e.dataTransfer.types.includes("application/x-add-text")) {
         e.preventDefault();
@@ -616,7 +886,12 @@ function renderPreview() {
         const ov = document.createElement("div");
         ov.className = "bbox-overlay";
         ov.dataset.overlayId = f.id;
-        if ((effective[f.id] !== undefined && effective[f.id] !== f.text) || Math.abs(off.dx) >= 1 || Math.abs(off.dy) >= 1) {
+        if (
+          (effective[f.id] !== undefined && effective[f.id] !== f.text) ||
+          Math.abs(off.dx) >= 1 ||
+          Math.abs(off.dy) >= 1 ||
+          Boolean(state.fontOverrides[f.id])
+        ) {
           ov.classList.add("modified");
         }
         ov.style.left = `${((x0 + off.dx) / p.width) * 100}%`;
@@ -641,6 +916,29 @@ function renderPreview() {
         makeAddedTextDraggable(aov, item, p);
         wrapper.appendChild(aov);
       }
+
+      const pageSigs = state.addedImages.filter((s) => s.page === p.page);
+      for (const sig of pageSigs) {
+        const sov = document.createElement("div");
+        sov.className = "sig-overlay";
+        sov.style.left = `${(sig.x / p.width) * 100}%`;
+        sov.style.top = `${(sig.y / p.height) * 100}%`;
+        sov.style.width = `${(sig.width / p.width) * 100}%`;
+        sov.style.height = `${(sig.height / p.height) * 100}%`;
+        sov.title = `${sig.name} - drag to move, corner handle to resize`;
+
+        const simg = document.createElement("img");
+        simg.src = sig.data_url;
+        simg.alt = sig.name;
+        sov.appendChild(simg);
+
+        const handle = document.createElement("div");
+        handle.className = "sig-resize-handle";
+        sov.appendChild(handle);
+
+        makeSignatureInteractive(sov, handle, sig, p);
+        wrapper.appendChild(sov);
+      }
     }
 
     el.previewStage.appendChild(wrapper);
@@ -653,7 +951,7 @@ function focusField(fieldId) {
   if (row) {
     row.classList.add("active-highlight");
     row.scrollIntoView({ behavior: "smooth", block: "center" });
-    const inp = row.querySelector("input");
+    const inp = row.querySelector(".field-input");
     if (inp) {
       inp.focus();
       inp.select();
@@ -672,6 +970,8 @@ async function refreshClonedPreview() {
     fd.append("offsets_json", JSON.stringify(state.offsets));
     fd.append("graphic_offsets_json", JSON.stringify(state.graphicOffsets));
     fd.append("added_texts_json", JSON.stringify(state.addedTexts));
+    fd.append("font_overrides_json", JSON.stringify(state.fontOverrides));
+    fd.append("added_images_json", JSON.stringify(state.addedImages));
 
     const res = await fetch("/api/preview-cloned", { method: "POST", body: fd });
     if (!res.ok) {
@@ -700,6 +1000,8 @@ async function generateAndDownload() {
     fd.append("offsets_json", JSON.stringify(state.offsets));
     fd.append("graphic_offsets_json", JSON.stringify(state.graphicOffsets));
     fd.append("added_texts_json", JSON.stringify(state.addedTexts));
+    fd.append("font_overrides_json", JSON.stringify(state.fontOverrides));
+    fd.append("added_images_json", JSON.stringify(state.addedImages));
     fd.append("output_format", targetFmt);
 
     const res = await fetch("/api/generate", { method: "POST", body: fd });
@@ -733,6 +1035,57 @@ function escapeAttr(s) {
   return escapeHtml(s);
 }
 
+// Bulk resize & style handlers
+function bulkDeltaSize(delta) {
+  if (!state.selectedFieldIds.size) return;
+  const snap = createSnapshot();
+  for (const fid of state.selectedFieldIds) {
+    const f = state.fields.find((x) => x.id === fid);
+    if (!f) continue;
+    const cur = state.fontOverrides[fid]?.font_size ?? f.font_size ?? 14;
+    setFieldFontOverride(fid, { font_size: Math.max(6, Math.min(300, Math.round(cur + delta))) });
+  }
+  pushHistorySnapshot(snap);
+  renderFields();
+  schedulePreviewUpdate();
+}
+
+el.bulkMinusBtn.addEventListener("click", () => bulkDeltaSize(-2));
+el.bulkPlusBtn.addEventListener("click", () => bulkDeltaSize(2));
+el.bulkSyncSizeBtn.addEventListener("click", () => {
+  if (!state.selectedFieldIds.size) return;
+  const firstId = Array.from(state.selectedFieldIds)[0];
+  const firstField = state.fields.find((x) => x.id === firstId);
+  if (!firstField) return;
+  const targetSize = Math.round(state.fontOverrides[firstId]?.font_size ?? firstField.font_size ?? 14);
+  const snap = createSnapshot();
+  for (const fid of state.selectedFieldIds) {
+    setFieldFontOverride(fid, { font_size: targetSize });
+  }
+  pushHistorySnapshot(snap);
+  renderFields();
+  schedulePreviewUpdate();
+});
+
+el.bulkFontSelect.addEventListener("change", (e) => {
+  const val = e.target.value;
+  if (!val || !state.selectedFieldIds.size) return;
+  const snap = createSnapshot();
+  for (const fid of state.selectedFieldIds) {
+    setFieldFontOverride(fid, { font_family: val });
+  }
+  e.target.value = "";
+  pushHistorySnapshot(snap);
+  renderFields();
+  schedulePreviewUpdate();
+});
+
+el.bulkClearBtn.addEventListener("click", () => {
+  state.selectedFieldIds.clear();
+  updateBulkBar();
+  renderFields();
+});
+
 // Event bindings
 el.docFileInput.addEventListener("change", (e) => {
   if (e.target.files[0]) uploadDocFile(e.target.files[0]);
@@ -760,6 +1113,14 @@ el.infoFileInput.addEventListener("change", async (e) => {
   el.infoTextarea.value = text;
   if (state.sessionId) {
     await runAutoMap(file, true);
+  }
+});
+
+el.sigFileInput.addEventListener("change", async (e) => {
+  const file = e.target.files[0];
+  if (file) {
+    await handleSignatureUpload(file);
+    e.target.value = "";
   }
 });
 
@@ -797,16 +1158,21 @@ el.resetFieldsBtn.addEventListener("click", () => {
   const prevSnap = createSnapshot();
   state.autoReplacements = {};
   state.manualReplacements = {};
+  state.fontOverrides = {};
+  state.selectedFieldIds.clear();
   state.offsets = {};
   state.graphicOffsets = {};
   state.addedTexts = [];
+  state.addedImages = [];
   state.clonedPreviews = [];
   state.activeTab = "original";
   el.infoTextarea.value = "";
   el.mapSummary.textContent = "";
   pushHistorySnapshot(prevSnap);
+  updateBulkBar();
   renderFields();
   renderAddedTexts();
+  renderAddedImages();
   renderPreview();
   setStatus("Reset all fields and positions");
 });

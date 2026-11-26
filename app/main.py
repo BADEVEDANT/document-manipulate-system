@@ -14,7 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from app.converter import convert_output
 from app.demo_generator import ensure_demo_files
 from app.docx_engine import clone_docx, extract_docx_fields
-from app.image_engine import clone_image, extract_image_fields
+from app.image_engine import clone_image, extract_image_fields, prepare_overlay_image
 from app.mapper import auto_map_fields, parse_user_info
 from app.pdf_engine import clone_pdf, extract_pdf_fields
 
@@ -101,6 +101,7 @@ def _register_document(doc_bytes: bytes, filename: str) -> dict[str, Any]:
         "file_type": extracted["file_type"],
         "ext": ext,
         "page_count": extracted["page_count"],
+        "theme_family": extracted.get("theme_family", "sans"),
         "fields": extracted["fields"],
         "graphics": extracted.get("graphics", []),
         "previews": extracted["previews"],
@@ -147,6 +148,30 @@ async def auto_map(
     }
 
 
+@app.post("/api/prepare-signature")
+async def prepare_signature(
+    file: UploadFile = File(...),
+    remove_bg: bool = Form(True),
+) -> dict[str, Any]:
+    """Convert an uploaded signature/logo into a transparent trimmed PNG data URL."""
+    import base64
+    import io
+
+    raw = await file.read()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Empty signature file.")
+    im = prepare_overlay_image(raw, remove_white_bg=remove_bg)
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return {
+        "name": file.filename or "signature.png",
+        "width": im.width,
+        "height": im.height,
+        "data_url": f"data:image/png;base64,{b64}",
+    }
+
+
 @app.post("/api/generate")
 async def generate_cloned_document(
     session_id: str = Form(...),
@@ -154,6 +179,8 @@ async def generate_cloned_document(
     offsets_json: str = Form("{}"),
     graphic_offsets_json: str = Form("{}"),
     added_texts_json: str = Form("[]"),
+    font_overrides_json: str = Form("{}"),
+    added_images_json: str = Form("[]"),
     output_format: str = Form("original"),
 ) -> Response:
     session = SESSIONS.get(session_id)
@@ -165,6 +192,8 @@ async def generate_cloned_document(
         offsets: dict[str, dict[str, float]] = json.loads(offsets_json)
         graphic_offsets: dict[str, dict[str, float]] = json.loads(graphic_offsets_json)
         added_texts: list[dict[str, Any]] = json.loads(added_texts_json)
+        font_overrides: dict[str, dict[str, Any]] = json.loads(font_overrides_json)
+        added_images: list[dict[str, Any]] = json.loads(added_images_json)
     except json.JSONDecodeError as exc:
         raise HTTPException(status_code=400, detail="Invalid JSON payload.") from exc
 
@@ -173,7 +202,13 @@ async def generate_cloned_document(
 
     if ext == "pdf":
         cloned_bytes = clone_pdf(
-            orig_bytes, replacements, offsets=offsets, graphic_offsets=graphic_offsets, added_texts=added_texts
+            orig_bytes,
+            replacements,
+            offsets=offsets,
+            graphic_offsets=graphic_offsets,
+            added_texts=added_texts,
+            font_overrides=font_overrides,
+            added_images=added_images,
         )
     elif ext == "docx":
         cloned_bytes = clone_docx(orig_bytes, replacements)
@@ -184,6 +219,8 @@ async def generate_cloned_document(
             offsets=offsets,
             graphic_offsets=graphic_offsets,
             added_texts=added_texts,
+            font_overrides=font_overrides,
+            added_images=added_images,
             out_ext="png" if output_format != ext else ext,
         )
     else:
@@ -207,6 +244,8 @@ async def preview_cloned_document(
     offsets_json: str = Form("{}"),
     graphic_offsets_json: str = Form("{}"),
     added_texts_json: str = Form("[]"),
+    font_overrides_json: str = Form("{}"),
+    added_images_json: str = Form("[]"),
 ) -> dict[str, Any]:
     """Generate the cloned PDF/Image and return PNG previews so the user can inspect the exact replica."""
     session = SESSIONS.get(session_id)
@@ -221,10 +260,18 @@ async def preview_cloned_document(
     offsets: dict[str, dict[str, float]] = json.loads(offsets_json)
     graphic_offsets: dict[str, dict[str, float]] = json.loads(graphic_offsets_json)
     added_texts: list[dict[str, Any]] = json.loads(added_texts_json)
+    font_overrides: dict[str, dict[str, Any]] = json.loads(font_overrides_json)
+    added_images: list[dict[str, Any]] = json.loads(added_images_json)
 
     if ext == "pdf":
         out_bytes = clone_pdf(
-            session["bytes"], replacements, offsets=offsets, graphic_offsets=graphic_offsets, added_texts=added_texts
+            session["bytes"],
+            replacements,
+            offsets=offsets,
+            graphic_offsets=graphic_offsets,
+            added_texts=added_texts,
+            font_overrides=font_overrides,
+            added_images=added_images,
         )
         extracted = extract_pdf_fields(out_bytes, preview_dpi=120)
         return {"previews": extracted["previews"]}
@@ -236,6 +283,8 @@ async def preview_cloned_document(
             offsets=offsets,
             graphic_offsets=graphic_offsets,
             added_texts=added_texts,
+            font_overrides=font_overrides,
+            added_images=added_images,
             out_ext="png",
         )
         import base64

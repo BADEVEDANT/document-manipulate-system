@@ -5,12 +5,14 @@ from __future__ import annotations
 import base64
 import io
 import statistics
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 import pymupdf as fitz  # PyMuPDF
 from PIL import Image
 
+from app.image_engine import prepare_overlay_image
 from app.mapper import detect_entity_type
 
 WINDOWS_FONT_MATCHES: list[tuple[tuple[str, ...], str, str, str, str]] = [
@@ -238,6 +240,10 @@ def extract_pdf_fields(pdf_bytes: bytes, preview_dpi: int = 120) -> dict[str, An
                     "origin": [round(v, 2) for v in sp["origin"]],
                     "font_name": sp["font_name"],
                     "base14_font": sp["base14_font"],
+                    "font_family": (
+                        "script" if any(k in sp["font_name"].lower() for k in ("script", "brush", "cursive", "callig"))
+                        else ("serif" if sp["base14_font"].startswith("ti") else "sans")
+                    ),
                     "font_size": sp["font_size"],
                     "is_bold": bool(sp["flags"] & 16) or "bo" in sp["base14_font"],
                     "color_hex": _rgb_to_hex(sp["color_rgb"]),
@@ -305,9 +311,13 @@ def extract_pdf_fields(pdf_bytes: bytes, preview_dpi: int = 120) -> dict[str, An
             }
         )
 
+    family_counts = Counter(f.get("font_family", "sans") for f in all_fields)
+    theme_family = family_counts.most_common(1)[0][0] if family_counts else "sans"
+
     return {
         "file_type": "pdf",
         "page_count": len(doc),
+        "theme_family": theme_family,
         "fields": all_fields,
         "graphics": all_graphics,
         "previews": previews,
@@ -348,11 +358,15 @@ def clone_pdf(
     offsets: dict[str, dict[str, float]] | None = None,
     graphic_offsets: dict[str, dict[str, float]] | None = None,
     added_texts: list[dict[str, Any]] | None = None,
+    font_overrides: dict[str, dict[str, Any]] | None = None,
+    added_images: list[dict[str, Any]] | None = None,
 ) -> bytes:
     """Redact modified/moved text and moved graphics in-place, then re-render with matched style & strict box-fit."""
     offsets = offsets or {}
     graphic_offsets = graphic_offsets or {}
     added_texts = added_texts or []
+    font_overrides = font_overrides or {}
+    added_images = added_images or []
 
     extracted = extract_pdf_fields(pdf_bytes, preview_dpi=72)
     field_map = {f["id"]: f for f in extracted["fields"]}
@@ -362,14 +376,15 @@ def clone_pdf(
     src_doc = fitz.open(stream=pdf_bytes, filetype="pdf")
 
     # Group targeted text fields and moved graphics by page
-    text_by_page: dict[int, list[tuple[dict[str, Any], str, float, float]]] = {}
+    text_by_page: dict[int, list[tuple[dict[str, Any], str, float, float, dict[str, Any]]]] = {}
     for fid, field in field_map.items():
         new_text = replacements.get(fid, field["text"])
         off = offsets.get(fid, {})
+        fov = font_overrides.get(fid, {})
         dx, dy = float(off.get("dx", 0.0)), float(off.get("dy", 0.0))
-        if new_text == field["text"] and abs(dx) < 0.5 and abs(dy) < 0.5:
+        if new_text == field["text"] and not fov and abs(dx) < 0.5 and abs(dy) < 0.5:
             continue
-        text_by_page.setdefault(field["page"], []).append((field, new_text, dx, dy))
+        text_by_page.setdefault(field["page"], []).append((field, new_text, dx, dy, fov))
 
     gfx_by_page: dict[int, list[tuple[dict[str, Any], float, float]]] = {}
     for gid, off in graphic_offsets.items():
@@ -385,9 +400,16 @@ def clone_pdf(
         if str(item.get("text", "")).strip():
             added_by_page.setdefault(int(item.get("page", 0)), []).append(item)
 
+    added_img_by_page: dict[int, list[dict[str, Any]]] = {}
+    for img_item in added_images:
+        if img_item.get("data_url"):
+            added_img_by_page.setdefault(int(img_item.get("page", 0)), []).append(img_item)
+
     sample_dpi = 144
     scale = sample_dpi / 72.0
-    affected_pages = sorted(set(text_by_page.keys()) | set(gfx_by_page.keys()) | set(added_by_page.keys()))
+    affected_pages = sorted(
+        set(text_by_page.keys()) | set(gfx_by_page.keys()) | set(added_by_page.keys()) | set(added_img_by_page.keys())
+    )
 
     for page_idx in affected_pages:
         page = doc[page_idx]
@@ -406,12 +428,12 @@ def clone_pdf(
 
         # 2. Redact modified/moved text boxes
         draw_ops: list[dict[str, Any]] = []
-        for field, new_text, dx, dy in text_by_page.get(page_idx, []):
+        for field, new_text, dx, dy, fov in text_by_page.get(page_idx, []):
             bbox = field["bbox"]
             bg_rgb = _sample_bg_color(pil_img, bbox, scale)
             redact_rect = fitz.Rect(bbox[0] - 1.5, bbox[1] - 0.8, bbox[2] + 1.5, bbox[3] + 0.8)
             page.add_redact_annot(redact_rect, fill=bg_rgb)
-            draw_ops.append({"field": field, "new_text": new_text, "dx": dx, "dy": dy})
+            draw_ops.append({"field": field, "new_text": new_text, "dx": dx, "dy": dy, "fov": fov})
 
         # Apply text redactions without touching unmoved graphics; for moved graphics, allow removing old art
         if gfx_items:
@@ -426,13 +448,21 @@ def clone_pdf(
             dest_rect = fitz.Rect(gb[0] + dx, gb[1] + dy, gb[2] + dx, gb[3] + dy)
             page.show_pdf_page(dest_rect, src_doc, page_idx, clip=orig_rect)
 
-        # 4. Draw updated/moved text with matched system font or Base14 fallback
+        # 4. Draw updated/moved/resized text with matched system font or Base14 fallback
         for op in draw_ops:
             field = op["field"]
             new_text = op["new_text"]
             dx, dy = op["dx"], op["dy"]
+            fov = op["fov"]
             fontname = field["base14_font"]
-            fontfile = _resolve_system_fontfile(field.get("font_name", ""), 16 if field.get("is_bold") else 0)
+
+            fam_ov = fov.get("font_family", "auto")
+            bold_ov = fov.get("is_bold")
+            use_bold = bool(bold_ov) if bold_ov is not None else field.get("is_bold", False)
+            font_hint = field.get("font_name", "") if fam_ov == "auto" else (
+                "georgia" if fam_ov == "serif" else ("script" if fam_ov == "script" else "arial")
+            )
+            fontfile = _resolve_system_fontfile(font_hint, 16 if use_bold else 0)
             if fontfile:
                 custom_fname = f"sys_{Path(fontfile).stem}"
                 page.insert_font(fontname=custom_fname, fontfile=fontfile)
@@ -441,18 +471,20 @@ def clone_pdf(
             else:
                 font_obj = fitz.Font(fontname=fontname)
 
-            fs = float(field["font_size"])
+            has_manual_size = fov.get("font_size") is not None
+            fs = float(fov.get("font_size") or field["font_size"])
             orig_x0, _, orig_x1, _ = field["bbox"]
             orig_y = float(field["origin"][1]) + dy
             color_rgb = tuple(field["color_rgb"])
 
-            # Strictly fit text within the original field box width (with minimal tolerance only for very tiny fields)
-            orig_w = max(24.0, orig_x1 - orig_x0)
-            max_w = min(orig_w, pw - (orig_x0 + dx) - 18.0) if not field["centered"] else min(orig_w, pw - 36.0)
-
-            text_w = font_obj.text_length(new_text, fontsize=fs)
-            if text_w > max_w and text_w > 0:
-                fs = max(5.5, fs * (max_w / text_w))
+            if not has_manual_size:
+                orig_w = max(24.0, orig_x1 - orig_x0)
+                max_w = min(orig_w, pw - (orig_x0 + dx) - 18.0) if not field["centered"] else min(orig_w, pw - 36.0)
+                text_w = font_obj.text_length(new_text, fontsize=fs)
+                if text_w > max_w and text_w > 0:
+                    fs = max(5.5, fs * (max_w / text_w))
+                    text_w = font_obj.text_length(new_text, fontsize=fs)
+            else:
                 text_w = font_obj.text_length(new_text, fontsize=fs)
 
             if field["centered"]:
@@ -497,5 +529,24 @@ def clone_pdf(
             else:
                 use_fn = "hebo" if bold else "helv"
             page.insert_text(fitz.Point(ax, ay + afs * 0.85), txt, fontname=use_fn, fontsize=afs, color=(cr, cg, cb))
+
+        # 6. Insert user-uploaded signatures / graphics
+        for img_item in added_img_by_page.get(page_idx, []):
+            data_url = img_item.get("data_url", "")
+            if not data_url:
+                continue
+            try:
+                raw_b64 = data_url.split(",", 1)[1] if "," in data_url else data_url
+                raw_bytes = base64.b64decode(raw_b64)
+                sig_im = prepare_overlay_image(raw_bytes, remove_white_bg=bool(img_item.get("remove_bg", True)))
+                buf = io.BytesIO()
+                sig_im.save(buf, format="PNG")
+                ix = float(img_item.get("x", 50))
+                iy = float(img_item.get("y", 50))
+                iw = max(12.0, float(img_item.get("width", 140)))
+                ih = max(12.0, float(img_item.get("height", 60)))
+                page.insert_image(fitz.Rect(ix, iy, ix + iw, iy + ih), stream=buf.getvalue())
+            except Exception:
+                continue
 
     return doc.tobytes(garbage=3, deflate=True)

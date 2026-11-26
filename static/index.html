@@ -114,7 +114,21 @@
               <button id="resetFieldsBtn" class="clay-btn clay-btn-ghost clay-btn-sm" disabled>Reset All</button>
             </div>
           </div>
-          <p class="muted small-note">Edit any field below or click directly on the document preview.</p>
+          <p class="muted small-note">Edit text, adjust size (+/-), or check multiple fields to resize and style together.</p>
+          <div id="bulkBar" class="bulk-bar hidden">
+            <span id="bulkCount" class="muted">0 selected</span>
+            <button id="bulkMinusBtn" class="clay-btn clay-btn-ghost clay-btn-sm" type="button" title="Decrease selected sizes">-2pt</button>
+            <button id="bulkPlusBtn" class="clay-btn clay-btn-ghost clay-btn-sm" type="button" title="Increase selected sizes">+2pt</button>
+            <button id="bulkSyncSizeBtn" class="clay-btn clay-btn-ghost clay-btn-sm" type="button" title="Apply first selected size to all">Sync Size</button>
+            <select id="bulkFontSelect" class="added-mini-select" title="Apply font theme to selected">
+              <option value="">Theme Font...</option>
+              <option value="auto">Auto</option>
+              <option value="serif">Serif</option>
+              <option value="script">Script</option>
+              <option value="sans">Sans</option>
+            </select>
+            <button id="bulkClearBtn" class="clay-btn clay-btn-ghost clay-btn-sm" type="button">Clear</button>
+          </div>
           <div id="fieldsList" class="fields-list">
             <div class="empty-state">Upload a document to inspect its detected fields.</div>
           </div>
@@ -129,9 +143,32 @@
             </div>
             <button id="addTextBtn" class="clay-btn clay-btn-secondary clay-btn-sm" draggable="true" title="Drag onto preview or click to place new text" disabled>+ Drag or Click to Add Text</button>
           </div>
-          <p class="muted small-note">Drag the button above onto any spot in the preview to place new text there.</p>
+          <p class="muted small-note">Drag the button above onto any spot in the preview to place new text matching the document theme.</p>
           <div id="addedTextsList" class="added-texts-list">
             <div class="empty-state-compact">No custom texts added yet.</div>
+          </div>
+        </section>
+
+        <!-- Uploaded Signatures / Images -->
+        <section class="clay-card" id="addedImagesCard">
+          <div class="card-header space-between wrap-header">
+            <div class="row-gap">
+              <span class="step-badge">S</span>
+              <h2>Signatures &amp; Images (<span id="addedImgCount">0</span>)</h2>
+            </div>
+            <label class="clay-btn clay-btn-secondary clay-btn-sm" id="sigUploadLabel">
+              + Upload Signature / Image
+              <input type="file" id="sigFileInput" accept=".png,.jpg,.jpeg,.webp,.bmp" hidden disabled />
+            </label>
+          </div>
+          <div class="sig-options-row">
+            <label class="toggle-label">
+              <input type="checkbox" id="sigRemoveBgToggle" checked />
+              <span>Remove white background (for scanned signatures)</span>
+            </label>
+          </div>
+          <div id="addedImagesList" class="added-texts-list">
+            <div class="empty-state-compact">Upload a signature or stamp image to place and resize it on the document.</div>
           </div>
         </section>
       </div>
