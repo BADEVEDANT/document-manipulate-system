@@ -18,7 +18,6 @@ const state = {
 
 const el = {
   statusBadge: document.getElementById("statusBadge"),
-  demoGrid: document.getElementById("demoGrid"),
   docDropzone: document.getElementById("docDropzone"),
   docFileInput: document.getElementById("docFileInput"),
   docFileLabel: document.getElementById("docFileLabel"),
@@ -52,44 +51,6 @@ function isLiveAutoEnabled() {
   return el.liveAutoToggle ? el.liveAutoToggle.checked : true;
 }
 
-async function loadDemos() {
-  const res = await fetch("/api/demos");
-  const data = await res.json();
-  el.demoGrid.innerHTML = "";
-  for (const d of data.demos) {
-    const card = document.createElement("div");
-    card.className = "demo-item";
-    card.innerHTML = `
-      <div>
-        <h3>${d.title}</h3>
-        <p>${d.description}</p>
-      </div>
-      <div class="demo-actions">
-        <button class="btn btn-primary btn-sm" data-demo-id="${d.id}">Load Demo</button>
-        <a class="btn btn-ghost btn-sm" href="/api/demos/download/${encodeURIComponent(d.doc_file)}" download>Doc</a>
-        <a class="btn btn-ghost btn-sm" href="/api/demos/download/${encodeURIComponent(d.info_file)}" download>Info</a>
-      </div>
-    `;
-    card.querySelector("[data-demo-id]").addEventListener("click", () => activateDemo(d.id));
-    el.demoGrid.appendChild(card);
-  }
-}
-
-async function activateDemo(demoId) {
-  setStatus("Loading demo...");
-  const res = await fetch(`/api/demos/load/${demoId}`, { method: "POST" });
-  if (!res.ok) {
-    setStatus("Failed to load demo");
-    return;
-  }
-  const data = await res.json();
-  applyLoadedDocument(data);
-  if (data.sample_info_text) {
-    el.infoTextarea.value = data.sample_info_text;
-    await runAutoMap();
-  }
-}
-
 function applyLoadedDocument(data) {
   state.sessionId = data.session_id;
   state.filename = data.filename;
@@ -114,7 +75,7 @@ function applyLoadedDocument(data) {
 
   renderFields();
   renderPreview();
-  setStatus(`Ready — ${state.fields.length} fields, ${state.graphics.length} graphics`);
+  setStatus(`Ready - ${state.fields.length} fields, ${state.graphics.length} graphics`);
 }
 
 async function uploadDocFile(file) {
@@ -146,7 +107,7 @@ async function runAutoMap(infoFile = null, forcePreview = false) {
     return;
   }
 
-  setStatus("Auto-mapping (Zero-AI)...");
+  setStatus("Mapping fields...");
   const fd = new FormData();
   fd.append("session_id", state.sessionId);
   fd.append("info_text", el.infoTextarea.value);
@@ -170,7 +131,7 @@ async function runAutoMap(infoFile = null, forcePreview = false) {
     state.autoReplacements[prop.field_id] = prop.new_text;
   }
 
-  el.mapSummary.textContent = `Mapped ${data.mapped_count} of ${data.parsed_count} info entries automatically.`;
+  el.mapSummary.textContent = `Mapped ${data.mapped_count} of ${data.parsed_count} info entries.`;
   renderFields();
   setStatus(`Mapped ${data.mapped_count} fields`);
 
@@ -213,12 +174,12 @@ function renderFields() {
     row.dataset.fieldId = f.id;
 
     const labelText = f.label_hint ? f.label_hint : `Field ${f.id}`;
-    const metaTag = f.entity_type !== "text" ? f.entity_type : (f.font_size ? `${f.font_size}pt` : "text");
+    const metaText = f.entity_type !== "text" ? f.entity_type : (f.font_size ? `${f.font_size}pt` : "text");
 
     row.innerHTML = `
       <div class="field-meta">
         <span class="field-label">${escapeHtml(labelText)}</span>
-        <span class="field-tag">${escapeHtml(metaTag)}</span>
+        <span class="field-meta-info">${escapeHtml(metaText)}</span>
       </div>
       <input class="field-input" type="text" value="${escapeAttr(currentVal)}" />
     `;
@@ -301,7 +262,7 @@ function makeDraggable(overlayEl, item, pageInfo, offsetMap, onClickNoDrag) {
         dy: Number((prevOff.dy + dyPx * scaleY).toFixed(2)),
       };
       overlayEl.classList.add("modified");
-      setStatus(`Moved ${item.id} — ${isLiveAutoEnabled() ? "updating preview..." : "click Update Preview"}`);
+      setStatus(`Moved ${item.id} - ${isLiveAutoEnabled() ? "updating preview..." : "click Update Preview"}`);
       schedulePreviewUpdate();
     }
 
@@ -325,9 +286,9 @@ function renderPreview() {
 
   if (!previews.length) {
     if (state.fileType === "docx") {
-      el.previewStage.innerHTML = `<div class="empty-state">DOCX loaded (${escapeHtml(state.filename)}).<br/>Edit fields on the left and click <strong>Generate &amp; Download</strong> to get your exact cloned .docx with all logos &amp; styles preserved.</div>`;
+      el.previewStage.innerHTML = `<div class="empty-state">DOCX loaded (${escapeHtml(state.filename)}).<br/>Edit fields on the left and click <strong>Generate and Download</strong> to download your cloned .docx with all logos and styles preserved.</div>`;
     } else {
-      el.previewStage.innerHTML = `<div class="empty-state">Document preview will appear here.</div>`;
+      el.previewStage.innerHTML = `<div class="empty-state">Document preview will appear here after upload.</div>`;
     }
     return;
   }
@@ -344,7 +305,6 @@ function renderPreview() {
     wrapper.appendChild(img);
 
     if (!showCloned) {
-      // Draggable graphic overlays (logos, seals, signatures)
       const pageGraphics = state.graphics.filter((g) => g.page === p.page && g.bbox);
       for (const g of pageGraphics) {
         const [x0, y0, x1, y1] = g.bbox;
@@ -356,12 +316,11 @@ function renderPreview() {
         gov.style.top = `${((y0 + off.dy) / p.height) * 100}%`;
         gov.style.width = `${((x1 - x0) / p.width) * 100}%`;
         gov.style.height = `${((y1 - y0) / p.height) * 100}%`;
-        gov.title = `Graphic (${g.kind}) — drag to move`;
+        gov.title = `Graphic (${g.kind}) - drag to move`;
         makeDraggable(gov, g, p, state.graphicOffsets, null);
         wrapper.appendChild(gov);
       }
 
-      // Click-to-edit & draggable text overlays
       const pageFields = state.fields.filter((f) => f.page === p.page && f.bbox);
       for (const f of pageFields) {
         const [x0, y0, x1, y1] = f.bbox;
@@ -446,7 +405,7 @@ async function generateAndDownload() {
   a.click();
   a.remove();
   URL.revokeObjectURL(url);
-  setStatus("Downloaded cloned document!");
+  setStatus("Downloaded cloned document");
 }
 
 function escapeHtml(s) {
@@ -510,7 +469,7 @@ el.resetFieldsBtn.addEventListener("click", () => {
   el.mapSummary.textContent = "";
   renderFields();
   renderPreview();
-  setStatus("Reset all fields & positions");
+  setStatus("Reset all fields and positions");
 });
 
 el.previewTabs.querySelectorAll(".tab-btn").forEach((btn) => {
@@ -519,5 +478,3 @@ el.previewTabs.querySelectorAll(".tab-btn").forEach((btn) => {
     renderPreview();
   });
 });
-
-loadDemos();

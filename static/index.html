@@ -3,106 +3,134 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>DocCloner — Zero-AI Exact Document & Certificate Cloner</title>
+  <title>Vertiq Document Cloner — Vertiq Technologies Private Limited</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <div class="brand-badge">DC</div>
+      <div class="brand-logo-wrap">
+        <img src="/static/assets/vertiq-icon.png" alt="Vertiq Logo" class="brand-logo" />
+      </div>
       <div>
-        <h1>DocCloner <span class="pill">Zero-AI Engine</span></h1>
-        <p class="subtitle">In-place PDF &amp; DOCX cloning — preserves logos, seals, borders, fonts &amp; backgrounds</p>
+        <h1>Vertiq Document Cloner</h1>
+        <p class="subtitle">In-place PDF, DOCX, and image cloning with preserved logos, seals, and layout</p>
       </div>
     </div>
-    <div class="topbar-actions">
-      <span id="statusBadge" class="status-badge">Ready</span>
+    <div class="topbar-status">
+      <span id="statusBadge" class="status-text">Ready</span>
     </div>
   </header>
 
   <main class="container">
-    <!-- Demo Bar -->
-    <section class="card demo-bar">
-      <div class="demo-header">
-        <div>
-          <h2>Quick Test Demos</h2>
-          <p class="muted">Load a built-in certificate or invoice (with vector logos, seals &amp; sample info) or download them to test manually.</p>
+    <!-- Instructions Panel -->
+    <section class="clay-card instructions-card">
+      <div class="instructions-header">
+        <h2>Instructions</h2>
+      </div>
+      <div class="instructions-grid">
+        <div class="instruction-step">
+          <span class="step-index">01</span>
+          <div>
+            <h3>Upload Source Document</h3>
+            <p>Upload a PDF, DOCX, or image file (.png, .jpg, .webp). Logos, seals, borders, and backgrounds are preserved automatically.</p>
+          </div>
+        </div>
+        <div class="instruction-step">
+          <span class="step-index">02</span>
+          <div>
+            <h3>Add Replacement Info</h3>
+            <p>Paste or upload Key: Value lines, JSON, or CSV. Match a field label to replace the full value, or use a specific word (e.g. Elena: Vedant) to replace only that word.</p>
+          </div>
+        </div>
+        <div class="instruction-step">
+          <span class="step-index">03</span>
+          <div>
+            <h3>Edit or Reposition</h3>
+            <p>Click any text box on the preview to edit it directly, or drag text and graphic boxes to move them to a new position.</p>
+          </div>
+        </div>
+        <div class="instruction-step">
+          <span class="step-index">04</span>
+          <div>
+            <h3>Preview and Download</h3>
+            <p>Review the cloned output in real time or via the Update Preview button, then download the final file.</p>
+          </div>
         </div>
       </div>
-      <div id="demoGrid" class="demo-grid"></div>
     </section>
 
-    <!-- 3-Step Workflow -->
+    <!-- Main 3-Step Workspace -->
     <div class="workflow-grid">
-      <!-- Left Column: Step 1 & Step 2 -->
+      <!-- Left Column -->
       <div class="left-col">
         <!-- Step 1 -->
-        <section class="card">
-          <div class="step-title">
-            <span class="step-num">1</span>
+        <section class="clay-card">
+          <div class="card-header">
+            <span class="step-badge">1</span>
             <h2>Upload Source Document</h2>
           </div>
           <label class="dropzone" id="docDropzone">
             <input type="file" id="docFileInput" accept=".pdf,.docx,.png,.jpg,.jpeg,.webp,.bmp" hidden />
             <div class="dropzone-inner">
               <strong id="docFileLabel">Drop PDF, DOCX, or Image here, or click to browse</strong>
-              <span class="muted">Certificates, invoices, letters, scans (.pdf, .docx, .png, .jpg, .webp)</span>
+              <span class="muted">Supported formats: .pdf, .docx, .png, .jpg, .jpeg, .webp, .bmp</span>
             </div>
           </label>
         </section>
 
         <!-- Step 2 -->
-        <section class="card">
-          <div class="step-title">
-            <span class="step-num">2</span>
+        <section class="clay-card">
+          <div class="card-header">
+            <span class="step-badge">2</span>
             <h2>Upload or Paste New Information</h2>
           </div>
           <div class="info-controls">
-            <label class="btn btn-secondary btn-sm">
+            <label class="clay-btn clay-btn-secondary clay-btn-sm">
               Upload Info File (.txt / .json / .csv)
               <input type="file" id="infoFileInput" accept=".txt,.json,.csv" hidden />
             </label>
-            <button id="autoMapBtn" class="btn btn-primary btn-sm" disabled>Auto-Map Info (Zero-AI)</button>
+            <button id="autoMapBtn" class="clay-btn clay-btn-primary clay-btn-sm" disabled>Auto-Map Info</button>
           </div>
           <textarea
             id="infoTextarea"
             rows="6"
-            placeholder="Paste Key: Value pairs or JSON, e.g.:&#10;Aarav Sharma: Priya Nair&#10;Issued On: November 26, 2026&#10;Certificate ID: VQ-2026-9920"
+            placeholder="Paste Key: Value pairs or JSON, for example:&#10;Aarav Sharma: Priya Nair&#10;Issued On: November 26, 2026&#10;Elena: Vedant"
           ></textarea>
           <div id="mapSummary" class="map-summary muted"></div>
         </section>
 
-        <!-- Extracted Fields Editor -->
-        <section class="card">
-          <div class="step-title space-between">
+        <!-- Detected Fields -->
+        <section class="clay-card">
+          <div class="card-header space-between">
             <div class="row-gap">
-              <span class="step-num">✎</span>
+              <span class="step-badge">F</span>
               <h2>Detected Fields (<span id="fieldCount">0</span>)</h2>
             </div>
-            <button id="resetFieldsBtn" class="btn btn-ghost btn-sm" disabled>Reset All</button>
+            <button id="resetFieldsBtn" class="clay-btn clay-btn-ghost clay-btn-sm" disabled>Reset All</button>
           </div>
-          <p class="muted small-note">Edit any field directly or click text on the PDF preview. Changed fields are highlighted.</p>
+          <p class="muted small-note">Edit any field below or click directly on the document preview.</p>
           <div id="fieldsList" class="fields-list">
-            <div class="empty-state">Upload a document or load a demo to inspect its fields.</div>
+            <div class="empty-state">Upload a document to inspect its detected fields.</div>
           </div>
         </section>
       </div>
 
-      <!-- Right Column: Visual Preview & Step 3 Generate -->
+      <!-- Right Column -->
       <div class="right-col">
-        <section class="card preview-card">
-          <div class="step-title space-between">
+        <section class="clay-card preview-card">
+          <div class="card-header space-between wrap-header">
             <div class="row-gap">
-              <span class="step-num">3</span>
-              <h2>Preview &amp; Generate</h2>
+              <span class="step-badge">3</span>
+              <h2>Preview and Generate</h2>
             </div>
             <div class="row-gap">
               <label class="toggle-label" title="Automatically refresh cloned preview as you type or drag">
                 <input type="checkbox" id="liveAutoToggle" checked />
                 <span>Live Auto-Update</span>
               </label>
-              <button id="previewClonedBtn" class="btn btn-secondary" disabled>Update Preview</button>
-              <button id="generateBtn" class="btn btn-success" disabled>Generate &amp; Download</button>
+              <button id="previewClonedBtn" class="clay-btn clay-btn-secondary" disabled>Update Preview</button>
+              <button id="generateBtn" class="clay-btn clay-btn-primary" disabled>Generate and Download</button>
             </div>
           </div>
 
@@ -112,12 +140,20 @@
           </div>
 
           <div id="previewStage" class="preview-stage">
-            <div class="empty-state">Document preview will appear here.</div>
+            <div class="empty-state">Document preview will appear here after upload.</div>
           </div>
         </section>
       </div>
     </div>
   </main>
+
+  <footer class="site-footer">
+    <div class="footer-inner">
+      <img src="/static/assets/vertiq-wordmark.png" alt="Vertiq Technologies Private Limited" class="footer-logo" />
+      <span class="footer-divider"></span>
+      <p class="footer-text">A product of Vertiq Technologies Private Limited</p>
+    </div>
+  </footer>
 
   <script src="/static/app.js"></script>
 </body>

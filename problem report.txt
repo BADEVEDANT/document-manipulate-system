@@ -1,0 +1,4 @@
+target for v2 
+1. when there is a graphisc behind the text it shows blury effect behind hte txt 
+2. we can only update one word at a time
+3. no option for adding nnew text 
