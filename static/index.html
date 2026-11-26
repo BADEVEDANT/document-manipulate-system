@@ -1,17 +1,19 @@
 <!DOCTYPE html>
 <html lang="en">
+
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Vertiq Document Cloner — Vertiq Technologies Private Limited</title>
+  <title>Document Cloner</title>
   <link rel="icon" type="image/png" href="/static/assets/vertiq-icon.png" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
+
 <body>
   <header class="topbar">
     <a href="https://www.thevertiq.in/" target="_blank" rel="noopener noreferrer" class="brand brand-link">
       <img src="/static/assets/vertiq-icon.png" alt="Vertiq Logo" class="brand-logo" />
-      <h1>Vertiq Document Cloner</h1>
+      <h1>Document Cloner</h1>
     </a>
     <div class="topbar-status">
       <span id="statusBadge" class="status-text">Ready</span>
@@ -29,21 +31,24 @@
           <span class="step-index">01</span>
           <div>
             <h3>Upload Source Document</h3>
-            <p>Upload a PDF, DOCX, or image file (.png, .jpg, .webp). Logos, seals, borders, and backgrounds are preserved automatically.</p>
+            <p>Upload a PDF, DOCX, or image file (.png, .jpg, .webp). Logos, seals, borders, and backgrounds are
+              preserved automatically.</p>
           </div>
         </div>
         <div class="instruction-step">
           <span class="step-index">02</span>
           <div>
             <h3>Add Replacement Info</h3>
-            <p>Paste or upload Key: Value lines, JSON, or CSV. Match a field label to replace the full value, or use a specific word (e.g. Elena: Vedant) to replace only that word.</p>
+            <p>Paste or upload Key: Value lines, JSON, or CSV. Match a field label to replace the full value, or use a
+              specific word (e.g. Elena: Vedant) to replace only that word.</p>
           </div>
         </div>
         <div class="instruction-step">
           <span class="step-index">03</span>
           <div>
             <h3>Edit or Reposition</h3>
-            <p>Click any text box on the preview to edit it directly, or drag text and graphic boxes to move them to a new position.</p>
+            <p>Click any text box on the preview to edit it directly, or drag text and graphic boxes to move them to a
+              new position.</p>
           </div>
         </div>
         <div class="instruction-step">
@@ -88,11 +93,8 @@
             </label>
             <button id="autoMapBtn" class="clay-btn clay-btn-primary clay-btn-sm" disabled>Auto-Map Info</button>
           </div>
-          <textarea
-            id="infoTextarea"
-            rows="6"
-            placeholder="Paste Key: Value pairs or JSON, for example:&#10;Aarav Sharma: Priya Nair&#10;Issued On: November 26, 2026&#10;Elena: Vedant"
-          ></textarea>
+          <textarea id="infoTextarea" rows="6"
+            placeholder="Paste Key: Value pairs or JSON, for example:&#10;Aarav Sharma: Priya Nair&#10;Issued On: November 26, 2026&#10;Elena: Vedant"></textarea>
           <div id="mapSummary" class="map-summary muted"></div>
         </section>
 
@@ -104,8 +106,10 @@
               <h2>Detected Fields (<span id="fieldCount">0</span>)</h2>
             </div>
             <div class="row-gap">
-              <button id="undoBtn" class="clay-btn clay-btn-ghost clay-btn-sm" title="Undo (Ctrl+Z)" disabled>Undo</button>
-              <button id="redoBtn" class="clay-btn clay-btn-ghost clay-btn-sm" title="Redo (Ctrl+Y)" disabled>Redo</button>
+              <button id="undoBtn" class="clay-btn clay-btn-ghost clay-btn-sm" title="Undo (Ctrl+Z)"
+                disabled>Undo</button>
+              <button id="redoBtn" class="clay-btn clay-btn-ghost clay-btn-sm" title="Redo (Ctrl+Y)"
+                disabled>Redo</button>
               <button id="resetFieldsBtn" class="clay-btn clay-btn-ghost clay-btn-sm" disabled>Reset All</button>
             </div>
           </div>
@@ -164,4 +168,5 @@
 
   <script src="/static/app.js"></script>
 </body>
+
 </html>

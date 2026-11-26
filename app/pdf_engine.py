@@ -5,12 +5,42 @@ from __future__ import annotations
 import base64
 import io
 import statistics
+from pathlib import Path
 from typing import Any
 
 import pymupdf as fitz  # PyMuPDF
 from PIL import Image
 
 from app.mapper import detect_entity_type
+
+WINDOWS_FONT_MATCHES: list[tuple[tuple[str, ...], str, str, str, str]] = [
+    (("georgia",), "georgia.ttf", "georgiab.ttf", "georgiai.ttf", "georgiaz.ttf"),
+    (("times", "nimbusrom"), "times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"),
+    (("garamond", "palatino", "book", "cambria"), "BOOKOS.TTF", "BOOKOSB.TTF", "BOOKOSI.TTF", "BOOKOSBI.TTF"),
+    (("calibri",), "calibri.ttf", "calibrib.ttf", "calibrii.ttf", "calibriz.ttf"),
+    (("segoe",), "segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf"),
+    (("verdana",), "verdana.ttf", "verdanab.ttf", "verdanai.ttf", "verdanaz.ttf"),
+    (("tahoma",), "tahoma.ttf", "tahomabd.ttf", "tahoma.ttf", "tahomabd.ttf"),
+    (("consola",), "consola.ttf", "consolab.ttf", "consolai.ttf", "consolaz.ttf"),
+    (("cour", "mono"), "cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf"),
+    (("brush", "script", "cursive", "callig"), "segoesc.ttf", "SCRIPTBL.TTF", "BRUSHSCI.TTF", "BRUSHSCI.TTF"),
+    (("arial", "helv", "sans"), "arial.ttf", "arialbd.ttf", "ariali.ttf", "arialbi.ttf"),
+]
+
+
+def _resolve_system_fontfile(font_name: str, flags: int) -> str | None:
+    """Resolve a PDF font name + style flags to an exact Windows TrueType font file if available."""
+    name = (font_name or "").lower()
+    is_bold = bool(flags & 16) or any(k in name for k in ("bold", "black", "heavy", "demi", "medi"))
+    is_italic = bool(flags & 2) or any(k in name for k in ("italic", "oblique", "slant"))
+
+    for keywords, reg, bold, ital, bold_ital in WINDOWS_FONT_MATCHES:
+        if any(kw in name for kw in keywords):
+            chosen = bold_ital if (is_bold and is_italic) else (bold if is_bold else (ital if is_italic else reg))
+            fp = Path("C:/Windows/Fonts") / chosen
+            if fp.exists():
+                return str(fp)
+    return None
 
 
 def _int_color_to_rgb(color_int: int) -> tuple[float, float, float]:
@@ -389,12 +419,21 @@ def clone_pdf(
             dest_rect = fitz.Rect(gb[0] + dx, gb[1] + dy, gb[2] + dx, gb[3] + dy)
             page.show_pdf_page(dest_rect, src_doc, page_idx, clip=orig_rect)
 
-        # 4. Draw updated/moved text
+        # 4. Draw updated/moved text with matched system font or Base14 fallback
         for op in draw_ops:
             field = op["field"]
             new_text = op["new_text"]
             dx, dy = op["dx"], op["dy"]
             fontname = field["base14_font"]
+            fontfile = _resolve_system_fontfile(field.get("font_name", ""), 16 if field.get("is_bold") else 0)
+            if fontfile:
+                custom_fname = f"sys_{Path(fontfile).stem}"
+                page.insert_font(fontname=custom_fname, fontfile=fontfile)
+                fontname = custom_fname
+                font_obj = fitz.Font(fontfile=fontfile)
+            else:
+                font_obj = fitz.Font(fontname=fontname)
+
             fs = float(field["font_size"])
             orig_x0, _, orig_x1, _ = field["bbox"]
             orig_y = float(field["origin"][1]) + dy
@@ -405,10 +444,10 @@ def clone_pdf(
             else:
                 max_w = max(orig_x1 - orig_x0 + 40.0, pw - (orig_x0 + dx) - 36.0)
 
-            text_w = fitz.get_text_length(new_text, fontname=fontname, fontsize=fs)
+            text_w = font_obj.text_length(new_text, fontsize=fs)
             if text_w > max_w and text_w > 0:
                 fs = max(fs * 0.58, fs * (max_w / text_w))
-                text_w = fitz.get_text_length(new_text, fontname=fontname, fontsize=fs)
+                text_w = font_obj.text_length(new_text, fontsize=fs)
 
             if field["centered"]:
                 orig_cx = (orig_x0 + orig_x1) / 2.0 + dx
