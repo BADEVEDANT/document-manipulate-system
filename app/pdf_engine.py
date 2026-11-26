@@ -347,10 +347,12 @@ def clone_pdf(
     replacements: dict[str, str],
     offsets: dict[str, dict[str, float]] | None = None,
     graphic_offsets: dict[str, dict[str, float]] | None = None,
+    added_texts: list[dict[str, Any]] | None = None,
 ) -> bytes:
-    """Redact modified/moved text and moved graphics in-place, then re-render with matched style & position."""
+    """Redact modified/moved text and moved graphics in-place, then re-render with matched style & strict box-fit."""
     offsets = offsets or {}
     graphic_offsets = graphic_offsets or {}
+    added_texts = added_texts or []
 
     extracted = extract_pdf_fields(pdf_bytes, preview_dpi=72)
     field_map = {f["id"]: f for f in extracted["fields"]}
@@ -378,9 +380,14 @@ def clone_pdf(
         if g:
             gfx_by_page.setdefault(g["page"], []).append((g, dx, dy))
 
+    added_by_page: dict[int, list[dict[str, Any]]] = {}
+    for item in added_texts:
+        if str(item.get("text", "")).strip():
+            added_by_page.setdefault(int(item.get("page", 0)), []).append(item)
+
     sample_dpi = 144
     scale = sample_dpi / 72.0
-    affected_pages = sorted(set(text_by_page.keys()) | set(gfx_by_page.keys()))
+    affected_pages = sorted(set(text_by_page.keys()) | set(gfx_by_page.keys()) | set(added_by_page.keys()))
 
     for page_idx in affected_pages:
         page = doc[page_idx]
@@ -439,14 +446,13 @@ def clone_pdf(
             orig_y = float(field["origin"][1]) + dy
             color_rgb = tuple(field["color_rgb"])
 
-            if field["centered"]:
-                max_w = pw - 72.0
-            else:
-                max_w = max(orig_x1 - orig_x0 + 40.0, pw - (orig_x0 + dx) - 36.0)
+            # Strictly fit text within the original field box width (with minimal tolerance only for very tiny fields)
+            orig_w = max(24.0, orig_x1 - orig_x0)
+            max_w = min(orig_w, pw - (orig_x0 + dx) - 18.0) if not field["centered"] else min(orig_w, pw - 36.0)
 
             text_w = font_obj.text_length(new_text, fontsize=fs)
             if text_w > max_w and text_w > 0:
-                fs = max(fs * 0.58, fs * (max_w / text_w))
+                fs = max(5.5, fs * (max_w / text_w))
                 text_w = font_obj.text_length(new_text, fontsize=fs)
 
             if field["centered"]:
@@ -462,5 +468,34 @@ def clone_pdf(
                 fontsize=fs,
                 color=color_rgb,
             )
+
+        # 5. Draw user-added custom text elements
+        for item in added_by_page.get(page_idx, []):
+            txt = str(item.get("text", "")).strip()
+            if not txt:
+                continue
+            ax = float(item.get("x", 40))
+            ay = float(item.get("y", 40))
+            afs = float(item.get("font_size", 16))
+            hex_c = str(item.get("color_hex", "#1e293b")).lstrip("#")
+            try:
+                cr = int(hex_c[0:2], 16) / 255.0
+                cg = int(hex_c[2:4], 16) / 255.0
+                cb = int(hex_c[4:6], 16) / 255.0
+            except Exception:
+                cr, cg, cb = 0.1, 0.15, 0.2
+            fam = item.get("family", "sans")
+            bold = bool(item.get("bold", False))
+            italic = bool(item.get("italic", False))
+            flags = (16 if bold else 0) | (2 if italic else 0)
+            fname_hint = "georgia" if fam == "serif" else ("script" if fam == "script" else "arial")
+            ffile = _resolve_system_fontfile(fname_hint, flags)
+            if ffile:
+                cfn = f"add_{Path(ffile).stem}"
+                page.insert_font(fontname=cfn, fontfile=ffile)
+                use_fn = cfn
+            else:
+                use_fn = "hebo" if bold else "helv"
+            page.insert_text(fitz.Point(ax, ay + afs * 0.85), txt, fontname=use_fn, fontsize=afs, color=(cr, cg, cb))
 
     return doc.tobytes(garbage=3, deflate=True)

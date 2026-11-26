@@ -153,6 +153,7 @@ async def generate_cloned_document(
     replacements_json: str = Form(...),
     offsets_json: str = Form("{}"),
     graphic_offsets_json: str = Form("{}"),
+    added_texts_json: str = Form("[]"),
     output_format: str = Form("original"),
 ) -> Response:
     session = SESSIONS.get(session_id)
@@ -163,6 +164,7 @@ async def generate_cloned_document(
         replacements: dict[str, str] = json.loads(replacements_json)
         offsets: dict[str, dict[str, float]] = json.loads(offsets_json)
         graphic_offsets: dict[str, dict[str, float]] = json.loads(graphic_offsets_json)
+        added_texts: list[dict[str, Any]] = json.loads(added_texts_json)
     except json.JSONDecodeError as exc:
         raise HTTPException(status_code=400, detail="Invalid JSON payload.") from exc
 
@@ -170,12 +172,19 @@ async def generate_cloned_document(
     orig_bytes = session["bytes"]
 
     if ext == "pdf":
-        cloned_bytes = clone_pdf(orig_bytes, replacements, offsets=offsets, graphic_offsets=graphic_offsets)
+        cloned_bytes = clone_pdf(
+            orig_bytes, replacements, offsets=offsets, graphic_offsets=graphic_offsets, added_texts=added_texts
+        )
     elif ext == "docx":
         cloned_bytes = clone_docx(orig_bytes, replacements)
     elif ext in IMAGE_EXTS:
         cloned_bytes = clone_image(
-            orig_bytes, replacements, offsets=offsets, graphic_offsets=graphic_offsets, out_ext="png" if output_format != ext else ext
+            orig_bytes,
+            replacements,
+            offsets=offsets,
+            graphic_offsets=graphic_offsets,
+            added_texts=added_texts,
+            out_ext="png" if output_format != ext else ext,
         )
     else:
         raise HTTPException(status_code=400, detail="Unsupported document type.")
@@ -197,6 +206,7 @@ async def preview_cloned_document(
     replacements_json: str = Form(...),
     offsets_json: str = Form("{}"),
     graphic_offsets_json: str = Form("{}"),
+    added_texts_json: str = Form("[]"),
 ) -> dict[str, Any]:
     """Generate the cloned PDF/Image and return PNG previews so the user can inspect the exact replica."""
     session = SESSIONS.get(session_id)
@@ -210,15 +220,23 @@ async def preview_cloned_document(
     replacements: dict[str, str] = json.loads(replacements_json)
     offsets: dict[str, dict[str, float]] = json.loads(offsets_json)
     graphic_offsets: dict[str, dict[str, float]] = json.loads(graphic_offsets_json)
+    added_texts: list[dict[str, Any]] = json.loads(added_texts_json)
 
     if ext == "pdf":
-        out_bytes = clone_pdf(session["bytes"], replacements, offsets=offsets, graphic_offsets=graphic_offsets)
+        out_bytes = clone_pdf(
+            session["bytes"], replacements, offsets=offsets, graphic_offsets=graphic_offsets, added_texts=added_texts
+        )
         extracted = extract_pdf_fields(out_bytes, preview_dpi=120)
         return {"previews": extracted["previews"]}
 
     if ext in IMAGE_EXTS:
         out_bytes = clone_image(
-            session["bytes"], replacements, offsets=offsets, graphic_offsets=graphic_offsets, out_ext="png"
+            session["bytes"],
+            replacements,
+            offsets=offsets,
+            graphic_offsets=graphic_offsets,
+            added_texts=added_texts,
+            out_ext="png",
         )
         import base64
         b64 = base64.b64encode(out_bytes).decode("ascii")

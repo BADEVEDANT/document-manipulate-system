@@ -9,6 +9,7 @@ const state = {
   manualReplacements: {}, // field_id -> new_text
   offsets: {},            // field_id -> {dx, dy} in doc units (PDF pts or image px)
   graphicOffsets: {},     // graphic_id -> {dx, dy} in doc units
+  addedTexts: [],         // [{id, page, text, x, y, font_size, family, bold, italic, color_hex}]
   originalPreviews: [],
   clonedPreviews: [],
   activeTab: "original",
@@ -16,10 +17,14 @@ const state = {
   previewDebounceTimer: null,
   undoStack: [],
   redoStack: [],
+  activeRequests: 0,
 };
 
 const el = {
   statusBadge: document.getElementById("statusBadge"),
+  statusSpinner: document.getElementById("statusSpinner"),
+  loadingOverlay: document.getElementById("loadingOverlay"),
+  loadingMessage: document.getElementById("loadingMessage"),
   docDropzone: document.getElementById("docDropzone"),
   docFileInput: document.getElementById("docFileInput"),
   docFileLabel: document.getElementById("docFileLabel"),
@@ -29,6 +34,9 @@ const el = {
   mapSummary: document.getElementById("mapSummary"),
   fieldCount: document.getElementById("fieldCount"),
   fieldsList: document.getElementById("fieldsList"),
+  addedCount: document.getElementById("addedCount"),
+  addedTextsList: document.getElementById("addedTextsList"),
+  addTextBtn: document.getElementById("addTextBtn"),
   undoBtn: document.getElementById("undoBtn"),
   redoBtn: document.getElementById("redoBtn"),
   resetFieldsBtn: document.getElementById("resetFieldsBtn"),
@@ -42,6 +50,23 @@ const el = {
 
 function setStatus(msg) {
   el.statusBadge.textContent = msg;
+}
+
+function setLoading(isLoading, message = "Processing...") {
+  if (isLoading) {
+    state.activeRequests += 1;
+    if (el.statusSpinner) el.statusSpinner.classList.remove("hidden");
+    if (el.loadingOverlay) {
+      el.loadingMessage.textContent = message;
+      el.loadingOverlay.classList.remove("hidden");
+    }
+  } else {
+    state.activeRequests = Math.max(0, state.activeRequests - 1);
+    if (state.activeRequests === 0) {
+      if (el.statusSpinner) el.statusSpinner.classList.add("hidden");
+      if (el.loadingOverlay) el.loadingOverlay.classList.add("hidden");
+    }
+  }
 }
 
 function getEffectiveReplacements() {
@@ -62,6 +87,7 @@ function createSnapshot() {
     manualReplacements: state.manualReplacements,
     offsets: state.offsets,
     graphicOffsets: state.graphicOffsets,
+    addedTexts: state.addedTexts,
     infoText: el.infoTextarea.value,
   });
 }
@@ -82,8 +108,10 @@ function restoreSnapshot(snapJson) {
   state.manualReplacements = snap.manualReplacements || {};
   state.offsets = snap.offsets || {};
   state.graphicOffsets = snap.graphicOffsets || {};
+  state.addedTexts = snap.addedTexts || [];
   el.infoTextarea.value = snap.infoText || "";
   renderFields();
+  renderAddedTexts();
   renderPreview();
   if (supportsVisualPreview() && isLiveAutoEnabled()) {
     refreshClonedPreview();
@@ -123,6 +151,7 @@ function applyLoadedDocument(data) {
   state.manualReplacements = {};
   state.offsets = {};
   state.graphicOffsets = {};
+  state.addedTexts = [];
   state.originalPreviews = data.previews || [];
   state.clonedPreviews = [];
   state.activeTab = "original";
@@ -134,29 +163,36 @@ function applyLoadedDocument(data) {
   el.resetFieldsBtn.disabled = false;
   el.generateBtn.disabled = false;
   el.exportFormatSelect.disabled = false;
+  el.addTextBtn.disabled = !supportsVisualPreview();
   el.previewClonedBtn.disabled = !supportsVisualPreview();
   el.mapSummary.textContent = "";
   updateUndoRedoButtons();
 
   renderFields();
+  renderAddedTexts();
   renderPreview();
   setStatus(`Ready - ${state.fields.length} fields, ${state.graphics.length} graphics`);
 }
 
 async function uploadDocFile(file) {
   setStatus(`Parsing ${file.name}...`);
-  const fd = new FormData();
-  fd.append("file", file);
-  const res = await fetch("/api/upload-doc", { method: "POST", body: fd });
-  const data = await res.json();
-  if (!res.ok) {
-    alert(data.detail || "Upload failed");
-    setStatus("Upload error");
-    return;
-  }
-  applyLoadedDocument(data);
-  if (el.infoTextarea.value.trim()) {
-    await runAutoMap();
+  setLoading(true, `Analyzing ${file.name}...`);
+  try {
+    const fd = new FormData();
+    fd.append("file", file);
+    const res = await fetch("/api/upload-doc", { method: "POST", body: fd });
+    const data = await res.json();
+    if (!res.ok) {
+      alert(data.detail || "Upload failed");
+      setStatus("Upload error");
+      return;
+    }
+    applyLoadedDocument(data);
+    if (el.infoTextarea.value.trim()) {
+      await runAutoMap();
+    }
+  } finally {
+    setLoading(false);
   }
 }
 
@@ -175,37 +211,42 @@ async function runAutoMap(infoFile = null, forcePreview = false) {
   }
 
   setStatus("Mapping fields...");
-  const fd = new FormData();
-  fd.append("session_id", state.sessionId);
-  fd.append("info_text", el.infoTextarea.value);
-  if (infoFile) {
-    fd.append("info_file", infoFile);
-  }
+  setLoading(true, "Mapping information to fields...");
+  try {
+    const fd = new FormData();
+    fd.append("session_id", state.sessionId);
+    fd.append("info_text", el.infoTextarea.value);
+    if (infoFile) {
+      fd.append("info_file", infoFile);
+    }
 
-  const res = await fetch("/api/auto-map", { method: "POST", body: fd });
-  const data = await res.json();
-  if (!res.ok) {
+    const res = await fetch("/api/auto-map", { method: "POST", body: fd });
+    const data = await res.json();
+    if (!res.ok) {
+      state.autoReplacements = {};
+      el.mapSummary.textContent = data.detail || "No valid Key: Value pairs found.";
+      pushHistorySnapshot(prevSnap);
+      renderFields();
+      if (forcePreview || isLiveAutoEnabled()) schedulePreviewUpdate();
+      setStatus("Waiting for valid info");
+      return;
+    }
+
     state.autoReplacements = {};
-    el.mapSummary.textContent = data.detail || "No valid Key: Value pairs found.";
+    for (const prop of data.proposals) {
+      state.autoReplacements[prop.field_id] = prop.new_text;
+    }
     pushHistorySnapshot(prevSnap);
+
+    el.mapSummary.textContent = `Mapped ${data.mapped_count} of ${data.parsed_count} info entries.`;
     renderFields();
-    if (forcePreview || isLiveAutoEnabled()) schedulePreviewUpdate();
-    setStatus("Waiting for valid info");
-    return;
-  }
+    setStatus(`Mapped ${data.mapped_count} fields`);
 
-  state.autoReplacements = {};
-  for (const prop of data.proposals) {
-    state.autoReplacements[prop.field_id] = prop.new_text;
-  }
-  pushHistorySnapshot(prevSnap);
-
-  el.mapSummary.textContent = `Mapped ${data.mapped_count} of ${data.parsed_count} info entries.`;
-  renderFields();
-  setStatus(`Mapped ${data.mapped_count} fields`);
-
-  if (supportsVisualPreview() && (forcePreview || isLiveAutoEnabled())) {
-    await refreshClonedPreview();
+    if (supportsVisualPreview() && (forcePreview || isLiveAutoEnabled())) {
+      await refreshClonedPreview();
+    }
+  } finally {
+    setLoading(false);
   }
 }
 
@@ -284,6 +325,112 @@ function renderFields() {
   }
 }
 
+function addCustomTextAt(page, x, y) {
+  if (!state.sessionId || !supportsVisualPreview()) return;
+  const prevSnap = createSnapshot();
+  const pageInfo = state.originalPreviews.find((p) => p.page === page) || state.originalPreviews[0];
+  const defaultFs = state.fileType === "image" ? Math.max(18, Math.round(pageInfo.height * 0.025)) : 16;
+  const id = `add_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  state.addedTexts.push({
+    id,
+    page,
+    text: "New Text",
+    x: Number(x.toFixed(1)),
+    y: Number(y.toFixed(1)),
+    font_size: defaultFs,
+    family: "sans",
+    bold: false,
+    italic: false,
+    color_hex: "#1e293b",
+  });
+  pushHistorySnapshot(prevSnap);
+  renderAddedTexts();
+  renderPreview();
+  schedulePreviewUpdate();
+  setStatus("Added new text - drag to reposition or edit on the left");
+}
+
+function renderAddedTexts() {
+  el.addedCount.textContent = state.addedTexts.length;
+  if (!state.addedTexts.length) {
+    el.addedTextsList.innerHTML = `<div class="empty-state-compact">No custom texts added yet.</div>`;
+    return;
+  }
+
+  el.addedTextsList.innerHTML = "";
+  for (const item of state.addedTexts) {
+    const row = document.createElement("div");
+    row.className = "added-row";
+    row.innerHTML = `
+      <input class="field-input added-txt-inp" type="text" value="${escapeAttr(item.text)}" placeholder="Enter text..." />
+      <div class="added-row-controls">
+        <select class="added-mini-select added-fam">
+          <option value="sans" ${item.family === "sans" ? "selected" : ""}>Sans</option>
+          <option value="serif" ${item.family === "serif" ? "selected" : ""}>Serif</option>
+          <option value="script" ${item.family === "script" ? "selected" : ""}>Script</option>
+        </select>
+        <input class="added-mini-num added-size" type="number" min="8" max="240" value="${item.font_size}" title="Font size" />
+        <input class="added-color-input added-clr" type="color" value="${item.color_hex}" title="Text color" />
+        <label class="toggle-label"><input type="checkbox" class="added-bold" ${item.bold ? "checked" : ""} /> Bold</label>
+        <button class="clay-btn clay-btn-ghost clay-btn-sm added-del" type="button" title="Remove">Remove</button>
+      </div>
+    `;
+
+    const txtInp = row.querySelector(".added-txt-inp");
+    let preSnap = null;
+    txtInp.addEventListener("focus", () => { preSnap = createSnapshot(); });
+    txtInp.addEventListener("input", (e) => {
+      item.text = e.target.value;
+      if (state.activeTab === "original") renderPreview();
+      schedulePreviewUpdate();
+    });
+    txtInp.addEventListener("blur", () => {
+      if (preSnap !== null) { pushHistorySnapshot(preSnap); preSnap = null; }
+    });
+
+    row.querySelector(".added-fam").addEventListener("change", (e) => {
+      const snap = createSnapshot();
+      item.family = e.target.value;
+      pushHistorySnapshot(snap);
+      if (state.activeTab === "original") renderPreview();
+      schedulePreviewUpdate();
+    });
+
+    row.querySelector(".added-size").addEventListener("change", (e) => {
+      const snap = createSnapshot();
+      item.font_size = Math.max(8, Number(e.target.value) || 16);
+      pushHistorySnapshot(snap);
+      if (state.activeTab === "original") renderPreview();
+      schedulePreviewUpdate();
+    });
+
+    row.querySelector(".added-clr").addEventListener("input", (e) => {
+      item.color_hex = e.target.value;
+      if (state.activeTab === "original") renderPreview();
+      schedulePreviewUpdate();
+    });
+
+    row.querySelector(".added-bold").addEventListener("change", (e) => {
+      const snap = createSnapshot();
+      item.bold = e.target.checked;
+      pushHistorySnapshot(snap);
+      if (state.activeTab === "original") renderPreview();
+      schedulePreviewUpdate();
+    });
+
+    row.querySelector(".added-del").addEventListener("click", () => {
+      const snap = createSnapshot();
+      state.addedTexts = state.addedTexts.filter((x) => x.id !== item.id);
+      pushHistorySnapshot(snap);
+      renderAddedTexts();
+      renderPreview();
+      schedulePreviewUpdate();
+    });
+
+    el.addedTextsList.appendChild(row);
+  }
+}
+
 function updateOverlayHighlight(fieldId) {
   const overlay = el.previewStage.querySelector(`[data-overlay-id="${fieldId}"]`);
   if (!overlay) return;
@@ -352,6 +499,48 @@ function makeDraggable(overlayEl, item, pageInfo, offsetMap, onClickNoDrag) {
   });
 }
 
+function makeAddedTextDraggable(overlayEl, item, pageInfo) {
+  overlayEl.addEventListener("mousedown", (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const wrapper = overlayEl.parentElement;
+    const rect = wrapper.getBoundingClientRect();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startItemX = item.x;
+    const startItemY = item.y;
+    const preSnap = createSnapshot();
+    let moved = false;
+    overlayEl.classList.add("dragging");
+
+    function onMove(ev) {
+      const dxPx = ev.clientX - startX;
+      const dyPx = ev.clientY - startY;
+      if (Math.abs(dxPx) > 3 || Math.abs(dyPx) > 3) moved = true;
+      const nx = Math.max(0, startItemX + dxPx * (pageInfo.width / rect.width));
+      const ny = Math.max(0, startItemY + dyPx * (pageInfo.height / rect.height));
+      overlayEl.style.left = `${(nx / pageInfo.width) * 100}%`;
+      overlayEl.style.top = `${(ny / pageInfo.height) * 100}%`;
+    }
+
+    function onUp(ev) {
+      document.removeEventListener("mousemove", onMove);
+      document.removeEventListener("mouseup", onUp);
+      overlayEl.classList.remove("dragging");
+      if (!moved) return;
+      const dxPx = ev.clientX - startX;
+      const dyPx = ev.clientY - startY;
+      item.x = Number(Math.max(0, startItemX + dxPx * (pageInfo.width / rect.width)).toFixed(1));
+      item.y = Number(Math.max(0, startItemY + dyPx * (pageInfo.height / rect.height)).toFixed(1));
+      pushHistorySnapshot(preSnap);
+      schedulePreviewUpdate();
+    }
+
+    document.addEventListener("mousemove", onMove);
+    document.addEventListener("mouseup", onUp);
+  });
+}
+
 function renderPreview() {
   const showCloned = state.activeTab === "cloned" && state.clonedPreviews.length > 0;
   const previews = showCloned ? state.clonedPreviews : state.originalPreviews;
@@ -379,6 +568,24 @@ function renderPreview() {
   for (const p of previews) {
     const wrapper = document.createElement("div");
     wrapper.className = "page-wrapper";
+
+    // Enable drag-and-drop new text placement directly onto any page
+    wrapper.addEventListener("dragover", (e) => {
+      if (e.dataTransfer.types.includes("application/x-add-text")) {
+        e.preventDefault();
+        wrapper.classList.add("drop-target");
+      }
+    });
+    wrapper.addEventListener("dragleave", () => wrapper.classList.remove("drop-target"));
+    wrapper.addEventListener("drop", (e) => {
+      if (!e.dataTransfer.types.includes("application/x-add-text")) return;
+      e.preventDefault();
+      wrapper.classList.remove("drop-target");
+      const rect = wrapper.getBoundingClientRect();
+      const docX = ((e.clientX - rect.left) / rect.width) * p.width;
+      const docY = ((e.clientY - rect.top) / rect.height) * p.height;
+      addCustomTextAt(p.page, docX, docY);
+    });
 
     const img = document.createElement("img");
     img.src = p.image_data_url;
@@ -420,6 +627,20 @@ function renderPreview() {
         makeDraggable(ov, f, p, state.offsets, () => focusField(f.id));
         wrapper.appendChild(ov);
       }
+
+      const pageAdded = state.addedTexts.filter((a) => a.page === p.page);
+      for (const item of pageAdded) {
+        const aov = document.createElement("div");
+        aov.className = "added-overlay";
+        aov.style.left = `${(item.x / p.width) * 100}%`;
+        aov.style.top = `${(item.y / p.height) * 100}%`;
+        aov.style.color = item.color_hex;
+        aov.style.fontSize = `${Math.max(11, Math.round((item.font_size / p.height) * 420))}px`;
+        aov.textContent = item.text || "New Text";
+        aov.title = "Drag to reposition added text";
+        makeAddedTextDraggable(aov, item, p);
+        wrapper.appendChild(aov);
+      }
     }
 
     el.previewStage.appendChild(wrapper);
@@ -443,53 +664,65 @@ function focusField(fieldId) {
 async function refreshClonedPreview() {
   if (!state.sessionId || !supportsVisualPreview()) return;
   setStatus("Updating preview...");
-  const fd = new FormData();
-  fd.append("session_id", state.sessionId);
-  fd.append("replacements_json", JSON.stringify(getEffectiveReplacements()));
-  fd.append("offsets_json", JSON.stringify(state.offsets));
-  fd.append("graphic_offsets_json", JSON.stringify(state.graphicOffsets));
+  setLoading(true, "Rendering cloned preview...");
+  try {
+    const fd = new FormData();
+    fd.append("session_id", state.sessionId);
+    fd.append("replacements_json", JSON.stringify(getEffectiveReplacements()));
+    fd.append("offsets_json", JSON.stringify(state.offsets));
+    fd.append("graphic_offsets_json", JSON.stringify(state.graphicOffsets));
+    fd.append("added_texts_json", JSON.stringify(state.addedTexts));
 
-  const res = await fetch("/api/preview-cloned", { method: "POST", body: fd });
-  if (!res.ok) {
-    setStatus("Preview failed");
-    return;
+    const res = await fetch("/api/preview-cloned", { method: "POST", body: fd });
+    if (!res.ok) {
+      setStatus("Preview failed");
+      return;
+    }
+    const data = await res.json();
+    state.clonedPreviews = data.previews || [];
+    state.activeTab = "cloned";
+    renderPreview();
+    setStatus("Cloned preview updated");
+  } finally {
+    setLoading(false);
   }
-  const data = await res.json();
-  state.clonedPreviews = data.previews || [];
-  state.activeTab = "cloned";
-  renderPreview();
-  setStatus("Cloned preview updated");
 }
 
 async function generateAndDownload() {
   if (!state.sessionId) return;
   const targetFmt = el.exportFormatSelect ? el.exportFormatSelect.value : "original";
   setStatus("Generating cloned document...");
-  const fd = new FormData();
-  fd.append("session_id", state.sessionId);
-  fd.append("replacements_json", JSON.stringify(getEffectiveReplacements()));
-  fd.append("offsets_json", JSON.stringify(state.offsets));
-  fd.append("graphic_offsets_json", JSON.stringify(state.graphicOffsets));
-  fd.append("output_format", targetFmt);
+  setLoading(true, "Generating final document...");
+  try {
+    const fd = new FormData();
+    fd.append("session_id", state.sessionId);
+    fd.append("replacements_json", JSON.stringify(getEffectiveReplacements()));
+    fd.append("offsets_json", JSON.stringify(state.offsets));
+    fd.append("graphic_offsets_json", JSON.stringify(state.graphicOffsets));
+    fd.append("added_texts_json", JSON.stringify(state.addedTexts));
+    fd.append("output_format", targetFmt);
 
-  const res = await fetch("/api/generate", { method: "POST", body: fd });
-  if (!res.ok) {
-    alert("Generation failed");
-    setStatus("Generation error");
-    return;
+    const res = await fetch("/api/generate", { method: "POST", body: fd });
+    if (!res.ok) {
+      alert("Generation failed");
+      setStatus("Generation error");
+      return;
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    const stem = state.filename.replace(/\.[^.]+$/, "");
+    const outExt = targetFmt === "original" ? state.ext : targetFmt;
+    a.href = url;
+    a.download = `${stem}_cloned.${outExt}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    setStatus(`Downloaded ${stem}_cloned.${outExt}`);
+  } finally {
+    setLoading(false);
   }
-  const blob = await res.blob();
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  const stem = state.filename.replace(/\.[^.]+$/, "");
-  const outExt = targetFmt === "original" ? state.ext : targetFmt;
-  a.href = url;
-  a.download = `${stem}_cloned.${outExt}`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
-  setStatus(`Downloaded ${stem}_cloned.${outExt}`);
 }
 
 function escapeHtml(s) {
@@ -542,6 +775,21 @@ el.previewClonedBtn.addEventListener("click", async () => {
 });
 el.generateBtn.addEventListener("click", () => generateAndDownload());
 
+el.addTextBtn.addEventListener("dragstart", (e) => {
+  e.dataTransfer.setData("application/x-add-text", "1");
+  e.dataTransfer.effectAllowed = "copy";
+  if (state.activeTab !== "original") {
+    state.activeTab = "original";
+    renderPreview();
+  }
+});
+
+el.addTextBtn.addEventListener("click", () => {
+  const p = state.originalPreviews[0];
+  if (!p) return;
+  addCustomTextAt(p.page, p.width * 0.35, p.height * 0.45);
+});
+
 el.undoBtn.addEventListener("click", () => undo());
 el.redoBtn.addEventListener("click", () => redo());
 
@@ -551,12 +799,14 @@ el.resetFieldsBtn.addEventListener("click", () => {
   state.manualReplacements = {};
   state.offsets = {};
   state.graphicOffsets = {};
+  state.addedTexts = [];
   state.clonedPreviews = [];
   state.activeTab = "original";
   el.infoTextarea.value = "";
   el.mapSummary.textContent = "";
   pushHistorySnapshot(prevSnap);
   renderFields();
+  renderAddedTexts();
   renderPreview();
   setStatus("Reset all fields and positions");
 });
@@ -568,7 +818,6 @@ el.previewTabs.querySelectorAll(".tab-btn").forEach((btn) => {
   });
 });
 
-// Keyboard shortcuts: Ctrl+Z (Undo) and Ctrl+Y / Ctrl+Shift+Z (Redo)
 document.addEventListener("keydown", (e) => {
   const mod = e.ctrlKey || e.metaKey;
   if (!mod) return;

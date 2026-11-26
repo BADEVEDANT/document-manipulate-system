@@ -16,6 +16,7 @@
       <h1>Document Cloner</h1>
     </a>
     <div class="topbar-status">
+      <span id="statusSpinner" class="inline-spinner hidden" aria-hidden="true"></span>
       <span id="statusBadge" class="status-text">Ready</span>
     </div>
   </header>
@@ -118,6 +119,21 @@
             <div class="empty-state">Upload a document to inspect its detected fields.</div>
           </div>
         </section>
+
+        <!-- Custom Added Texts -->
+        <section class="clay-card" id="addedTextsCard">
+          <div class="card-header space-between">
+            <div class="row-gap">
+              <span class="step-badge">+</span>
+              <h2>Added Texts (<span id="addedCount">0</span>)</h2>
+            </div>
+            <button id="addTextBtn" class="clay-btn clay-btn-secondary clay-btn-sm" draggable="true" title="Drag onto preview or click to place new text" disabled>+ Drag or Click to Add Text</button>
+          </div>
+          <p class="muted small-note">Drag the button above onto any spot in the preview to place new text there.</p>
+          <div id="addedTextsList" class="added-texts-list">
+            <div class="empty-state-compact">No custom texts added yet.</div>
+          </div>
+        </section>
       </div>
 
       <!-- Right Column -->
@@ -146,12 +162,18 @@
           </div>
 
           <div class="preview-tabs" id="previewTabs" style="display:none;">
-            <button class="tab-btn active" data-tab="original">Original (Click to edit / Drag to move)</button>
+            <button class="tab-btn active" data-tab="original">Original (Click to edit / Drag to move / Drop new text)</button>
             <button class="tab-btn" data-tab="cloned">Cloned Output Preview</button>
           </div>
 
-          <div id="previewStage" class="preview-stage">
-            <div class="empty-state">Document preview will appear here after upload.</div>
+          <div class="preview-stage-wrap">
+            <div id="loadingOverlay" class="loading-overlay hidden" role="status" aria-live="polite">
+              <div class="clay-spinner"></div>
+              <span id="loadingMessage">Processing document...</span>
+            </div>
+            <div id="previewStage" class="preview-stage">
+              <div class="empty-state">Document preview will appear here after upload.</div>
+            </div>
           </div>
         </section>
       </div>

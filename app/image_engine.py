@@ -1,4 +1,4 @@
-"""Zero-AI Image (PNG/JPG/WEBP/BMP) OCR extractor, zero-blur glyph remover, and font-style cloner."""
+"""Zero-AI Image (PNG/JPG/WEBP/BMP) OCR extractor, zero-blur canvas restorer, and font-matched cloner."""
 
 from __future__ import annotations
 
@@ -40,6 +40,16 @@ def _get_ocr() -> RapidOCR:
     return _OCR_ENGINE
 
 
+def _hex_to_rgb(hex_str: str) -> tuple[int, int, int]:
+    s = (hex_str or "#141414").lstrip("#")
+    if len(s) != 6:
+        return (20, 20, 20)
+    try:
+        return (int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16))
+    except ValueError:
+        return (20, 20, 20)
+
+
 def _load_font(
     size_px: int,
     family: str = "sans",
@@ -51,30 +61,43 @@ def _load_font(
     for path in candidates:
         if Path(path).exists():
             try:
-                return ImageFont.truetype(path, max(10, size_px))
+                return ImageFont.truetype(path, max(8, size_px))
             except OSError:
                 continue
     return ImageFont.load_default()
 
 
+def _dominant_canvas_color(pixels_rgb: np.ndarray) -> tuple[int, int, int]:
+    """Find the dominant clean background RGB color using quantized 3D mode (immune to watermarks/outliers)."""
+    if len(pixels_rgb) == 0:
+        return (255, 255, 255)
+    # Quantize to buckets of 8 to find the densest canvas color cluster
+    q = (pixels_rgb // 8).astype(np.int32)
+    keys = q[:, 0] * 1024 + q[:, 1] * 32 + q[:, 2]
+    vals, counts = np.unique(keys, return_counts=True)
+    dom_key = vals[int(np.argmax(counts))]
+    cluster = pixels_rgb[keys == dom_key]
+    return tuple(int(v) for v in np.median(cluster, axis=0))
+
+
 def _sample_bg_and_fg(img_rgb: np.ndarray, bbox: list[float]) -> tuple[tuple[int, int, int], tuple[int, int, int]]:
-    """Sample median background RGB around bbox and median high-contrast foreground RGB inside bbox."""
+    """Sample dominant clean canvas RGB around bbox and high-contrast text ink RGB inside bbox."""
     h, w, _ = img_rgb.shape
     x0, y0, x1, y1 = int(bbox[0]), int(bbox[1]), int(bbox[2]), int(bbox[3])
 
-    bx0, by0 = max(0, x0 - 4), max(0, y0 - 4)
-    bx1, by1 = min(w - 1, x1 + 4), min(h - 1, y1 + 4)
+    bx0, by0 = max(0, x0 - 6), max(0, y0 - 6)
+    bx1, by1 = min(w - 1, x1 + 6), min(h - 1, y1 + 6)
 
     border_pixels = np.concatenate(
         [
-            img_rgb[by0, bx0 : bx1 + 1],
-            img_rgb[by1, bx0 : bx1 + 1],
-            img_rgb[by0 : by1 + 1, bx0],
-            img_rgb[by0 : by1 + 1, bx1],
+            img_rgb[by0 : min(h, y0 + 1), bx0 : bx1 + 1].reshape(-1, 3),
+            img_rgb[max(0, y1 - 1) : by1 + 1, bx0 : bx1 + 1].reshape(-1, 3),
+            img_rgb[by0 : by1 + 1, bx0 : min(w, x0 + 1)].reshape(-1, 3),
+            img_rgb[by0 : by1 + 1, max(0, x1 - 1) : bx1 + 1].reshape(-1, 3),
         ],
         axis=0,
     )
-    bg = tuple(int(v) for v in np.median(border_pixels, axis=0))
+    bg = _dominant_canvas_color(border_pixels)
 
     cx0, cy0 = max(0, x0), max(0, y0)
     cx1, cy1 = min(w, x1), min(h, y1)
@@ -83,7 +106,7 @@ def _sample_bg_and_fg(img_rgb: np.ndarray, bbox: list[float]) -> tuple[tuple[int
         return bg, (20, 20, 20)
 
     diff = np.linalg.norm(crop.astype(np.float32) - np.array(bg, dtype=np.float32), axis=2)
-    thresh = max(25.0, float(np.percentile(diff, 82)))
+    thresh = max(25.0, float(np.percentile(diff, 84)))
     ink_pixels = crop[diff >= thresh]
     if len(ink_pixels) == 0:
         flat_idx = int(np.argmax(diff))
@@ -94,8 +117,8 @@ def _sample_bg_and_fg(img_rgb: np.ndarray, bbox: list[float]) -> tuple[tuple[int
     return bg, fg
 
 
-def _build_glyph_mask(crop_rgb: np.ndarray, bg_rgb: tuple[int, int, int], fg_rgb: tuple[int, int, int]) -> np.ndarray:
-    """Identify only the pixels belonging to the text glyphs, preserving subtle watermarks/filigrees."""
+def _build_core_glyph_mask(crop_rgb: np.ndarray, bg_rgb: tuple[int, int, int], fg_rgb: tuple[int, int, int]) -> np.ndarray:
+    """Detect core text glyph pixels (excluding subtle background watermarks)."""
     bg_arr = np.array(bg_rgb, dtype=np.float32)
     fg_arr = np.array(fg_rgb, dtype=np.float32)
     fg_bg_dist = float(np.linalg.norm(fg_arr - bg_arr))
@@ -104,9 +127,9 @@ def _build_glyph_mask(crop_rgb: np.ndarray, bg_rgb: tuple[int, int, int], fg_rgb
     dist_bg = np.linalg.norm(crop_f - bg_arr, axis=2)
     dist_fg = np.linalg.norm(crop_f - fg_arr, axis=2)
 
-    # A pixel is text if it is significantly far from background AND closer to text color than background
-    min_bg_delta = max(24.0, fg_bg_dist * 0.34)
-    mask = ((dist_bg > min_bg_delta) & (dist_fg < dist_bg * 1.15)).astype(np.uint8)
+    # Strong text core threshold so light watermarks (small dist_bg, far from fg) are untouched
+    min_bg_delta = max(26.0, fg_bg_dist * 0.36)
+    mask = ((dist_bg > min_bg_delta) & (dist_fg < dist_bg * 1.25)).astype(np.uint8)
     return mask
 
 
@@ -133,7 +156,7 @@ def _analyze_text_style(
     if crop.size == 0:
         return default_style
 
-    glyph = _build_glyph_mask(crop, bg_rgb, fg_rgb)
+    glyph = _build_core_glyph_mask(crop, bg_rgb, fg_rgb)
     ys, xs = np.where(glyph > 0)
     if len(ys) < 12:
         return default_style
@@ -142,16 +165,13 @@ def _analyze_text_style(
     ink_h = max(8.0, float(y_max - y_min + 1))
     ink_top = float(y0 + y_min)
 
-    # 1. Boldness from average horizontal stroke width
     sub = glyph[y_min : y_max + 1, :]
     row_inks = sub.sum(axis=1)
-    # Count horizontal runs per row
     transitions = np.abs(np.diff(np.pad(sub, ((0, 0), (1, 1)), constant_values=0), axis=1)).sum(axis=1) / 2.0
     valid = transitions > 0
     avg_stroke = float(np.median(row_inks[valid] / transitions[valid])) if np.any(valid) else 2.0
     is_bold = (avg_stroke / ink_h) >= 0.115
 
-    # 2. Italic / slant from top-third vs bottom-third ink x-centroid
     third = max(1, (y_max - y_min + 1) // 3)
     top_xs = np.where(glyph[y_min : y_min + third, :] > 0)[1]
     bot_xs = np.where(glyph[y_max - third + 1 : y_max + 1, :] > 0)[1]
@@ -160,7 +180,6 @@ def _analyze_text_style(
         slant_shift = float(top_xs.mean() - bot_xs.mean())
         is_italic = slant_shift > ink_h * 0.09
 
-    # 3. Script/Cursive vs Serif vs Sans-serif
     col_has_ink = np.any(sub > 0, axis=0)
     gap_transitions = int(np.sum(np.diff(col_has_ink.astype(np.int8)) == 1))
     non_space_chars = max(1, len(text.replace(" ", "")))
@@ -169,7 +188,6 @@ def _analyze_text_style(
     if non_space_chars >= 4 and gap_transitions < non_space_chars * 0.52:
         family = "script"
     else:
-        # Serif check: serifs widen horizontal ink presence near top & bottom caps vs middle
         band = max(1, int(ink_h * 0.14))
         top_fill = float(sub[:band, :].mean())
         mid_start = max(band, int(ink_h * 0.35))
@@ -196,36 +214,64 @@ def _erase_text_zero_blur(
     bg_rgb: tuple[int, int, int],
     fg_rgb: tuple[int, int, int],
 ) -> None:
-    """Erase ONLY the old text glyph pixels in-place using scanline neighbor interpolation (zero blur)."""
+    """Erase old text glyphs and ALL anti-aliased/JPEG halos completely with ZERO blur or streaking.
+
+    1. Detect core text pixels + any pixel within a 3-5px halo that diverges from the clean canvas bg.
+    2. Reconstruct masked pixels strictly from the clean canvas background surface (never from halo or watermark pixels).
+    """
     h, w, _ = img_np.shape
-    x0, y0, x1, y1 = max(0, int(bbox[0]) - 2), max(0, int(bbox[1]) - 2), min(w, int(bbox[2]) + 2), min(h, int(bbox[3]) + 2)
+    box_h = max(10.0, bbox[3] - bbox[1])
+    pad = max(4, min(10, int(box_h * 0.08)))
+    x0, y0 = max(0, int(bbox[0]) - pad), max(0, int(bbox[1]) - pad)
+    x1, y1 = min(w, int(bbox[2]) + pad), min(h, int(bbox[3]) + pad)
     crop = img_np[y0:y1, x0:x1]
     if crop.size == 0:
         return
 
-    glyph = _build_glyph_mask(crop, bg_rgb, fg_rgb)
-    # Dilate by 1px to catch anti-aliasing halos cleanly
-    kernel = np.ones((3, 3), dtype=np.uint8)
-    glyph = cv2.dilate(glyph, kernel, iterations=1)
-
-    ch, cw, _ = crop.shape
     bg_arr = np.array(bg_rgb, dtype=np.float32)
+    fg_arr = np.array(fg_rgb, dtype=np.float32)
+    fg_bg_dist = float(np.linalg.norm(fg_arr - bg_arr))
+    dist_bg = np.linalg.norm(crop.astype(np.float32) - bg_arr, axis=2)
 
-    # Reconstruct each masked pixel by linearly interpolating between nearest non-glyph pixels left/right & top/bottom
+    # Core text mask
+    core = _build_core_glyph_mask(crop, bg_rgb, fg_rgb)
+    # Dilate generously to swallow ALL JPEG ringing and anti-aliased edge halos around thick letters
+    dilate_r = max(3, min(7, int(box_h * 0.055)))
+    k_size = dilate_r * 2 + 1
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size))
+    halo_zone = cv2.dilate(core, kernel, iterations=1)
+
+    # Within the halo zone, erase core + any pixel noticeably tinted away from clean canvas
+    erase_mask = (core > 0) | ((halo_zone > 0) & (dist_bg > max(14.0, fg_bg_dist * 0.10)))
+    # Also ensure interior pixels inside bounding rect that belong to residual strokes get erased
+    if not np.any(erase_mask):
+        return
+
+    # Build clean background plane strictly from pure canvas pixels (dist_bg <= 16.0)
+    pure_canvas_mask = (dist_bg <= 16.0) & (~erase_mask)
+    if np.sum(pure_canvas_mask) >= 16:
+        clean_pixels = crop[pure_canvas_mask]
+        canvas_color = np.median(clean_pixels, axis=0).astype(np.uint8)
+    else:
+        canvas_color = bg_arr.astype(np.uint8)
+
+    # Smooth row-wise baseline using ONLY pure canvas pixels (falls back to canvas_color, NEVER halo/watermark!)
+    ch, cw, _ = crop.shape
+    clean_plane = np.empty_like(crop)
+    clean_plane[:, :] = canvas_color
+
+    # Optional smooth gradient preservation if the background itself varies gently across rows
     for ry in range(ch):
-        row_mask = glyph[ry]
-        if not np.any(row_mask):
-            continue
-        non_mask_cols = np.where(row_mask == 0)[0]
-        if len(non_mask_cols) == 0:
-            crop[ry, :] = bg_arr.astype(np.uint8)
-            continue
-        for c in range(3):
-            crop[ry, :, c] = np.interp(
-                np.arange(cw),
-                non_mask_cols,
-                crop[ry, non_mask_cols, c],
-            ).astype(np.uint8)
+        valid_cols = np.where(pure_canvas_mask[ry])[0]
+        if len(valid_cols) >= 4:
+            for c in range(3):
+                clean_plane[ry, :, c] = np.interp(
+                    np.arange(cw),
+                    valid_cols,
+                    crop[ry, valid_cols, c],
+                ).astype(np.uint8)
+
+    crop[erase_mask] = clean_plane[erase_mask]
 
 
 def _fill_box_smooth_edge(img_np: np.ndarray, bbox: list[float]) -> None:
@@ -286,6 +332,37 @@ def _detect_image_graphics(img_rgb: np.ndarray, text_bboxes: list[list[float]]) 
     return graphics
 
 
+def _merge_ocr_spans(raw_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merge adjacent horizontal OCR boxes on the same line with matching height and color."""
+    if not raw_items:
+        return []
+    # Sort top-to-bottom (bucketed by ~half height), then left-to-right
+    sorted_items = sorted(raw_items, key=lambda it: (round(((it["bbox"][1] + it["bbox"][3]) / 2.0) / 14.0), it["bbox"][0]))
+    merged: list[dict[str, Any]] = []
+    for item in sorted_items:
+        if merged:
+            prev = merged[-1]
+            ph = prev["bbox"][3] - prev["bbox"][1]
+            ch = item["bbox"][3] - item["bbox"][1]
+            p_cy = (prev["bbox"][1] + prev["bbox"][3]) / 2.0
+            c_cy = (item["bbox"][1] + item["bbox"][3]) / 2.0
+            same_line = abs(p_cy - c_cy) <= max(ph, ch) * 0.35
+            similar_h = min(ph, ch) / max(1.0, max(ph, ch)) >= 0.72
+            gap = item["bbox"][0] - prev["bbox"][2]
+            color_diff = float(np.linalg.norm(np.array(prev["fg_rgb_255"]) - np.array(item["fg_rgb_255"])))
+            if same_line and similar_h and color_diff <= 65.0 and -6.0 <= gap <= max(ph, ch) * 0.95:
+                prev["text"] = prev["text"] + " " + item["text"]
+                prev["bbox"] = [
+                    min(prev["bbox"][0], item["bbox"][0]),
+                    min(prev["bbox"][1], item["bbox"][1]),
+                    max(prev["bbox"][2], item["bbox"][2]),
+                    max(prev["bbox"][3], item["bbox"][3]),
+                ]
+                continue
+        merged.append(item)
+    return merged
+
+
 def extract_image_fields(img_bytes: bytes) -> dict[str, Any]:
     """Extract OCR text boxes, font style metadata, colors, label hints, and graphics from an image."""
     pil_img = Image.open(io.BytesIO(img_bytes)).convert("RGB")
@@ -295,9 +372,7 @@ def extract_image_fields(img_bytes: bytes) -> dict[str, Any]:
     ocr = _get_ocr()
     result, _ = ocr(img_np)
 
-    fields: list[dict[str, Any]] = []
-    text_bboxes: list[list[float]] = []
-
+    raw_items: list[dict[str, Any]] = []
     if result:
         for item in result:
             box_pts, text, _conf = item
@@ -306,37 +381,51 @@ def extract_image_fields(img_bytes: bytes) -> dict[str, Any]:
             xs = [p[0] for p in box_pts]
             ys = [p[1] for p in box_pts]
             x0, y0, x1, y1 = float(min(xs)), float(min(ys)), float(max(xs)), float(max(ys))
-            text_bboxes.append([x0, y0, x1, y1])
-
             bg_rgb, fg_rgb = _sample_bg_and_fg(img_np, [x0, y0, x1, y1])
-            style = _analyze_text_style(img_np, [x0, y0, x1, y1], bg_rgb, fg_rgb, str(text).strip())
-            cx = (x0 + x1) / 2.0
-
-            # Calibrate TrueType point size from actual ink cap-height
-            font_px = max(10.0, style["ink_height"] / 0.72)
-
-            fields.append(
+            raw_items.append(
                 {
-                    "id": f"p0_f{len(fields)}",
-                    "page": 0,
                     "text": str(text).strip(),
-                    "label_hint": "",
-                    "entity_type": detect_entity_type(str(text)),
-                    "bbox": [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)],
-                    "origin": [round(x0, 2), round(y1, 2)],
-                    "font_size": round(font_px, 1),
-                    "font_family": style["family"],
-                    "is_bold": style["bold"],
-                    "is_italic": style["italic"],
-                    "ink_top": style["ink_top"],
-                    "color_rgb": [c / 255.0 for c in fg_rgb],
-                    "fg_rgb_255": list(fg_rgb),
+                    "bbox": [x0, y0, x1, y1],
                     "bg_rgb_255": list(bg_rgb),
-                    "centered": abs(cx - w / 2.0) <= w * 0.05,
-                    "page_width": float(w),
-                    "page_height": float(h),
+                    "fg_rgb_255": list(fg_rgb),
                 }
             )
+
+    merged_items = _merge_ocr_spans(raw_items)
+    fields: list[dict[str, Any]] = []
+    text_bboxes: list[list[float]] = []
+
+    for item in merged_items:
+        x0, y0, x1, y1 = item["bbox"]
+        text_bboxes.append([x0, y0, x1, y1])
+        bg_rgb, fg_rgb = _sample_bg_and_fg(img_np, [x0, y0, x1, y1])
+        style = _analyze_text_style(img_np, [x0, y0, x1, y1], bg_rgb, fg_rgb, item["text"])
+        cx = (x0 + x1) / 2.0
+        font_px = max(10.0, style["ink_height"] / 0.72)
+
+        fields.append(
+            {
+                "id": f"p0_f{len(fields)}",
+                "page": 0,
+                "text": item["text"],
+                "label_hint": "",
+                "entity_type": detect_entity_type(item["text"]),
+                "bbox": [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)],
+                "origin": [round(x0, 2), round(y1, 2)],
+                "font_size": round(font_px, 1),
+                "font_family": style["family"],
+                "is_bold": style["bold"],
+                "is_italic": style["italic"],
+                "ink_top": style["ink_top"],
+                "ink_height": style["ink_height"],
+                "color_rgb": [c / 255.0 for c in fg_rgb],
+                "fg_rgb_255": list(fg_rgb),
+                "bg_rgb_255": list(bg_rgb),
+                "centered": abs(cx - w / 2.0) <= w * 0.05,
+                "page_width": float(w),
+                "page_height": float(h),
+            }
+        )
 
     for i, sp in enumerate(fields):
         txt = sp["text"]
@@ -380,16 +469,46 @@ def extract_image_fields(img_bytes: bytes) -> dict[str, Any]:
     }
 
 
+def _fit_font_to_box(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    start_fs: int,
+    max_w: float,
+    max_h: float,
+    family: str,
+    bold: bool,
+    italic: bool,
+) -> tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, tuple[int, int, int, int]]:
+    """Dynamically scale font size down so text strictly fits within the original box dimensions."""
+    fs = max(8, start_fs)
+    while fs > 8:
+        font = _load_font(fs, family=family, bold=bold, italic=italic)
+        tb = draw.textbbox((0, 0), text, font=font)
+        tw = tb[2] - tb[0]
+        th = tb[3] - tb[1]
+        if tw <= max_w and th <= max_h:
+            return font, tb
+        # Step down proportionally for speed
+        ratio_w = (max_w / tw) if tw > max_w else 1.0
+        ratio_h = (max_h / th) if th > max_h else 1.0
+        next_fs = int(fs * min(ratio_w, ratio_h) * 0.96)
+        fs = next_fs if next_fs < fs else fs - 1
+    font = _load_font(8, family=family, bold=bold, italic=italic)
+    return font, draw.textbbox((0, 0), text, font=font)
+
+
 def clone_image(
     img_bytes: bytes,
     replacements: dict[str, str],
     offsets: dict[str, dict[str, float]] | None = None,
     graphic_offsets: dict[str, dict[str, float]] | None = None,
+    added_texts: list[dict[str, Any]] | None = None,
     out_ext: str = "png",
 ) -> bytes:
-    """Clone an image with zero-blur glyph removal and matched font family/weight/size."""
+    """Clone an image with zero-blur glyph removal, strict box-fit sizing, and added text support."""
     offsets = offsets or {}
     graphic_offsets = graphic_offsets or {}
+    added_texts = added_texts or []
 
     extracted = extract_image_fields(img_bytes)
     field_map = {f["id"]: f for f in extracted["fields"]}
@@ -397,9 +516,8 @@ def clone_image(
 
     pil_orig = Image.open(io.BytesIO(img_bytes)).convert("RGB")
     img_np = np.array(pil_orig).copy()
-    h, w, _ = img_np.shape
 
-    # 1. Snapshot and cleanly erase moved graphics (no blur)
+    # 1. Snapshot and cleanly erase moved graphics
     moved_graphics: list[tuple[Image.Image, int, int]] = []
     for gid, off in graphic_offsets.items():
         dx, dy = float(off.get("dx", 0)), float(off.get("dy", 0))
@@ -413,7 +531,7 @@ def clone_image(
         _fill_box_smooth_edge(img_np, g["bbox"])
         moved_graphics.append((crop, int(gx0 + dx), int(gy0 + dy)))
 
-    # 2. Erase ONLY old text glyph pixels (preserves watermarks/filigrees with zero blur)
+    # 2. Erase ONLY old text glyphs & halos (zero blur)
     text_ops: list[tuple[dict[str, Any], str, float, float]] = []
     for fid, f in field_map.items():
         new_text = replacements.get(fid, f["text"])
@@ -438,36 +556,51 @@ def clone_image(
     for crop, nx, ny in moved_graphics:
         pil_out.paste(crop, (nx, ny))
 
-    # 4. Draw updated/moved text with matched font family, bold, italic, and cap-height alignment
+    # 4. Draw updated/moved text strictly fitted inside its original bbox
     draw = ImageDraw.Draw(pil_out)
     for f, new_text, dx, dy in text_ops:
         x0, y0, x1, y1 = f["bbox"]
-        fs = int(round(f["font_size"]))
+        orig_w = max(16.0, x1 - x0)
+        orig_h = max(12.0, (y1 - y0) * 1.15)
+        start_fs = int(round(f["font_size"]))
         family = f.get("font_family", "sans")
         bold = f.get("is_bold", False)
         italic = f.get("is_italic", False)
-        font = _load_font(fs, family=family, bold=bold, italic=italic)
 
-        max_w = (w - 40) if f["centered"] else max(x1 - x0 + 40, w - x0 - 20)
-        tb = draw.textbbox((0, 0), new_text, font=font)
+        font, tb = _fit_font_to_box(draw, new_text, start_fs, orig_w, orig_h, family, bold, italic)
         tw = tb[2] - tb[0]
-        if tw > max_w and tw > 0:
-            fs = max(10, int(fs * (max_w / tw)))
-            font = _load_font(fs, family=family, bold=bold, italic=italic)
-            tb = draw.textbbox((0, 0), new_text, font=font)
-            tw = tb[2] - tb[0]
+        th = tb[3] - tb[1]
 
+        # Center inside the original box if centered field; otherwise left-align inside the original box
         if f["centered"]:
-            orig_cx = (x0 + x1) / 2.0 + dx
-            tx = orig_cx - tw / 2.0
+            box_cx = (x0 + x1) / 2.0 + dx
+            tx = box_cx - tw / 2.0
         else:
             tx = x0 + dx
 
-        # Align top of rendered glyphs to the original ink_top
-        ty = float(f.get("ink_top", y0)) + dy - tb[1]
+        # Vertically center within original ink bounds if font shrunk to fit
+        orig_ink_h = float(f.get("ink_height", y1 - y0))
+        v_pad = max(0.0, (orig_ink_h - th) / 2.0)
+        ty = float(f.get("ink_top", y0)) + v_pad + dy - tb[1]
 
         fg = tuple(f.get("fg_rgb_255", [20, 20, 20]))
         draw.text((tx, ty), new_text, font=font, fill=fg)
+
+    # 5. Draw user-added custom text elements
+    for item in added_texts:
+        txt = str(item.get("text", "")).strip()
+        if not txt:
+            continue
+        ax = float(item.get("x", 40))
+        ay = float(item.get("y", 40))
+        afs = int(round(float(item.get("font_size", 28))))
+        afam = item.get("family", "sans")
+        abold = bool(item.get("bold", False))
+        aitalic = bool(item.get("italic", False))
+        aclr = _hex_to_rgb(item.get("color_hex", "#1e293b"))
+        afont = _load_font(afs, family=afam, bold=abold, italic=aitalic)
+        tb = draw.textbbox((0, 0), txt, font=afont)
+        draw.text((ax, ay - tb[1]), txt, font=afont, fill=aclr)
 
     out_buf = io.BytesIO()
     fmt = "JPEG" if out_ext.lower() in ("jpg", "jpeg") else "PNG"
